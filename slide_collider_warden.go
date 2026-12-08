@@ -1,11 +1,10 @@
 package task
 
 import (
+	"encoding/json"
 	"errors"
 	"sync"
 )
-
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported while starting slides, stepping them, cancelling them and
 // moving snapshots between wards.
@@ -174,9 +173,35 @@ type SlideColliderWarden struct {
 	forcedStuns   int
 }
 
+// snapshotVersion tags the on-disk snapshot layout.
+const snapshotVersion = 1
+
+// slideSnapshot is the serializable absolute state of one warden.
+type slideSnapshot struct {
+	Version       int         `json:"version"`
+	Config        SlideConfig `json:"config"`
+	Frame         int         `json:"frame"`
+	Phase         SlidePhase  `json:"phase"`
+	Speed         int         `json:"speed"`
+	Height        int         `json:"height"`
+	Width         int         `json:"width"`
+	SlideStart    int         `json:"slideStart"`
+	SlideFrames   int         `json:"slideFrames"`
+	StunLeft      int         `json:"stunLeft"`
+	LastHeadroom  int         `json:"lastHeadroom"`
+	Blocked       bool        `json:"blocked"`
+	Slides        int         `json:"slides"`
+	Ticks         int         `json:"ticks"`
+	StandAttempts int         `json:"standAttempts"`
+	BlockedStands int         `json:"blockedStands"`
+	Jumps         int         `json:"jumps"`
+	Hits          int         `json:"hits"`
+	ForcedStuns   int         `json:"forcedStuns"`
+}
+
 // NewSlideColliderWarden builds a warden with the given bounds.
 func NewSlideColliderWarden(cfg SlideConfig) *SlideColliderWarden {
-	return &SlideColliderWarden{cfg: cfg}
+	return &SlideColliderWarden{cfg: cfg, height: cfg.StandingHeight, width: cfg.SlideWidth}
 }
 
 // Config returns the bounds the warden was built with.
@@ -216,40 +241,254 @@ func (w *SlideColliderWarden) Collider() Collider {
 
 // BeginSlide adjudicates one slide start at its submission frame.
 func (w *SlideColliderWarden) BeginSlide(req SlideRequest) (SlideResult, error) {
-	return SlideResult{}, errNotImplemented
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if req.Frame < 0 || req.Speed < 0 {
+		return SlideResult{}, ErrInvalidRequest
+	}
+	if req.Frame < w.frame {
+		return SlideResult{}, ErrFrameRegression
+	}
+	if w.phase != PhaseStanding {
+		return SlideResult{}, ErrSlideActive
+	}
+	if !req.Sprinting {
+		return SlideResult{}, ErrNotSprinting
+	}
+	if req.Speed < w.cfg.EntrySpeed {
+		return SlideResult{}, ErrTooSlow
+	}
+	w.frame = req.Frame
+	w.phase = PhaseSliding
+	w.speed = req.Speed
+	w.height = w.cfg.SlideHeight
+	w.width = w.cfg.SlideWidth
+	w.slideStart = req.Frame
+	w.slideFrames = 0
+	w.stunLeft = 0
+	w.blocked = false
+	w.slides++
+	return SlideResult{
+		StartFrame:     req.Frame,
+		Speed:          req.Speed,
+		ColliderHeight: w.cfg.SlideHeight,
+		MaxFrames:      w.cfg.MaxSlideFrames,
+	}, nil
 }
 
 // Tick advances the slide by one logical frame under one slope and headroom.
 func (w *SlideColliderWarden) Tick(tick SlideTick) (SlideReport, error) {
-	return SlideReport{}, errNotImplemented
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.phase != PhaseSliding && w.phase != PhaseStunned {
+		return SlideReport{}, ErrNotSliding
+	}
+	if tick.Headroom < 0 || tick.SlopeDegrees > w.cfg.MaxSlopeDegrees || tick.SlopeDegrees < -w.cfg.MaxSlopeDegrees {
+		return SlideReport{}, ErrInvalidRequest
+	}
+
+	w.frame++
+	w.ticks++
+	w.slideFrames++
+	w.lastHeadroom = tick.Headroom
+
+	gain := tick.SlopeDegrees * w.cfg.SlopeGain
+	if gain > w.cfg.MaxSlopeGain {
+		gain = w.cfg.MaxSlopeGain
+	}
+	if gain < -w.cfg.MaxSlopeGain {
+		gain = -w.cfg.MaxSlopeGain
+	}
+	delta := gain - w.cfg.Friction
+	w.speed += delta
+	if w.speed < 0 {
+		w.speed = 0
+	}
+
+	report := SlideReport{
+		Frame:        w.frame,
+		Speed:        w.speed,
+		SlopeDegrees: tick.SlopeDegrees,
+		Delta:        delta,
+	}
+
+	if w.phase == PhaseStunned {
+		w.stunLeft--
+		if w.stunLeft <= 0 {
+			w.attemptStand(tick.Headroom, &report)
+		}
+	} else if w.speed <= w.cfg.EndSpeed || w.slideFrames >= w.cfg.MaxSlideFrames {
+		w.attemptStand(tick.Headroom, &report)
+	}
+
+	report.ColliderHeight = w.height
+	report.Phase = w.phase
+	return report, nil
+}
+
+// attemptStand tries to raise the collider; low headroom keeps the slide low.
+// The caller must hold w.mu.
+func (w *SlideColliderWarden) attemptStand(headroom int, report *SlideReport) {
+	w.standAttempts++
+	report.StandAttempted = true
+	if headroom >= w.cfg.MinStandHeadroom {
+		w.phase = PhaseStanding
+		w.height = w.cfg.StandingHeight
+		w.stunLeft = 0
+		w.blocked = false
+		report.Stood = true
+		return
+	}
+	w.blockedStands++
+	w.blocked = true
+	if w.phase == PhaseStunned {
+		// Stun expired under a low ceiling: stay low and resume sliding so
+		// friction and future stand attempts keep running.
+		w.phase = PhaseSliding
+		w.stunLeft = 0
+	}
 }
 
 // Jump cancels an active slide and leaves the ground with the current speed.
 func (w *SlideColliderWarden) Jump() (JumpResult, error) {
-	return JumpResult{}, errNotImplemented
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.phase == PhaseStunned {
+		return JumpResult{}, ErrStunned
+	}
+	if w.phase != PhaseSliding {
+		return JumpResult{}, ErrNotSliding
+	}
+	w.phase = PhaseAirborne
+	w.height = w.cfg.StandingHeight
+	w.jumps++
+	return JumpResult{
+		Frame:           w.frame,
+		HorizontalSpeed: w.speed,
+		VerticalSpeed:   w.cfg.JumpSpeed,
+		Phase:           PhaseAirborne,
+	}, nil
 }
 
 // ApplyHit resolves one incoming hit against the active slide.
 func (w *SlideColliderWarden) ApplyHit(hit HitEvent) (HitReport, error) {
-	return HitReport{}, errNotImplemented
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if hit.Frame < 0 || hit.StunFrames < 0 {
+		return HitReport{}, ErrInvalidRequest
+	}
+	if w.phase != PhaseSliding {
+		return HitReport{}, ErrNotSliding
+	}
+	w.phase = PhaseStunned
+	w.stunLeft = hit.StunFrames
+	w.height = w.cfg.SlideHeight
+	w.hits++
+	w.forcedStuns++
+	return HitReport{
+		HitID:          hit.HitID,
+		Frame:          w.frame,
+		StunUntil:      w.frame + hit.StunFrames,
+		ColliderHeight: w.cfg.SlideHeight,
+		Phase:          PhaseStunned,
+	}, nil
 }
 
 // Land ends the airborne phase at the supplied horizontal speed.
 func (w *SlideColliderWarden) Land(speed int) error {
-	return errNotImplemented
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.phase != PhaseAirborne {
+		return ErrNotAirborne
+	}
+	if speed < 0 {
+		return ErrInvalidRequest
+	}
+	w.phase = PhaseStanding
+	w.height = w.cfg.StandingHeight
+	w.speed = speed
+	return nil
 }
 
 // Snapshot exports the full warden state.
 func (w *SlideColliderWarden) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	snap := slideSnapshot{
+		Version:       snapshotVersion,
+		Config:        w.cfg,
+		Frame:         w.frame,
+		Phase:         w.phase,
+		Speed:         w.speed,
+		Height:        w.height,
+		Width:         w.width,
+		SlideStart:    w.slideStart,
+		SlideFrames:   w.slideFrames,
+		StunLeft:      w.stunLeft,
+		LastHeadroom:  w.lastHeadroom,
+		Blocked:       w.blocked,
+		Slides:        w.slides,
+		Ticks:         w.ticks,
+		StandAttempts: w.standAttempts,
+		BlockedStands: w.blockedStands,
+		Jumps:         w.jumps,
+		Hits:          w.hits,
+		ForcedStuns:   w.forcedStuns,
+	}
+	return json.Marshal(snap)
 }
 
 // Restore replaces the full warden state from a snapshot.
 func (w *SlideColliderWarden) Restore(data []byte) error {
-	return errNotImplemented
+	var snap slideSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return ErrBadSnapshot
+	}
+	if snap.Version != snapshotVersion ||
+		snap.Frame < 0 || snap.Speed < 0 ||
+		snap.Phase < PhaseStanding || snap.Phase > PhaseAirborne ||
+		snap.Height <= 0 || snap.Width <= 0 ||
+		snap.SlideFrames < 0 || snap.StunLeft < 0 {
+		return ErrBadSnapshot
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.cfg = snap.Config
+	w.frame = snap.Frame
+	w.phase = snap.Phase
+	w.speed = snap.Speed
+	w.height = snap.Height
+	w.width = snap.Width
+	w.slideStart = snap.SlideStart
+	w.slideFrames = snap.SlideFrames
+	w.stunLeft = snap.StunLeft
+	w.lastHeadroom = snap.LastHeadroom
+	w.blocked = snap.Blocked
+	w.slides = snap.Slides
+	w.ticks = snap.Ticks
+	w.standAttempts = snap.StandAttempts
+	w.blockedStands = snap.BlockedStands
+	w.jumps = snap.Jumps
+	w.hits = snap.Hits
+	w.forcedStuns = snap.ForcedStuns
+	return nil
 }
 
 // Stats reports cumulative counters plus current slide values.
 func (w *SlideColliderWarden) Stats() SlideStats {
-	return SlideStats{}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return SlideStats{
+		Slides:         w.slides,
+		Ticks:          w.ticks,
+		StandAttempts:  w.standAttempts,
+		BlockedStands:  w.blockedStands,
+		Jumps:          w.jumps,
+		Hits:           w.hits,
+		ForcedStuns:    w.forcedStuns,
+		Frame:          w.frame,
+		Speed:          w.speed,
+		ColliderHeight: w.height,
+		Phase:          w.phase,
+	}
 }
