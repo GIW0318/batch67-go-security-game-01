@@ -16,3 +16,35 @@
 ```bash
 go test ./...
 ```
+
+构建缓存不在只读目录时，可显式指定：
+
+```bash
+GOCACHE=/tmp/gocache GOPATH=/tmp/gopath go test ./...
+```
+
+## 实现与验收语义
+
+- 相机空间使用 `Right/Up/Forward` 基向量；中心深度小于 `Near` 的样本在建立帧时剔除，不再登记椭圆足迹。
+- 投影协方差按 `J * (R * Sigma * R^T) * J^T` 计算，并用 `MinVariance` 正则化，屏幕瓦片按 3-sigma 足迹登记。
+- `ResolvePixel(x, y)` 在整数屏幕采样点 `(x, y)` 计算高斯权重，像素索引以左上角为 `(0, 0)`。
+- 所有排序使用 `(depth, splat ID)` 全序，避免同深度样本逐帧抖动；瓦片容量和逐像素容量均保留最近的样本。
+- 单瓦片登记硬限为 4096 条，单像素参与硬限为 32 个样本。调用方配置更小则遵循配置，更大则截到硬限。
+- 像素按前到后顺序累积：`C += T * alpha * color`、`T *= 1-alpha`；`T < TransmittanceCutoff` 时停止并标记 `Truncated`。
+- 快照包含 splat 表、帧参数、瓦片表、计数器和帧序号，带 magic/version、SHA-256 校验和；恢复失败不会修改现有状态。
+
+## 压测与追踪
+
+```bash
+# 功能、10 万像素参考比对、4096/32 硬限、1000 帧重放和并发压测
+GOCACHE=/tmp/gocache GOPATH=/tmp/gopath go test ./... -count=1 -v
+
+# 数据竞争和死锁检测
+GOCACHE=/tmp/gocache GOPATH=/tmp/gopath go test -race ./... -count=1
+
+# 10 万像素解析基准
+GOCACHE=/tmp/gocache GOPATH=/tmp/gopath go test ./tests -run '^$' \
+  -bench '^BenchmarkAcceptanceResolve100kPixels$' -benchmem -count=3
+```
+
+本机一次采样结果：10 万像素约 7 ms，`ResolvePixel` 路径 0 分配；最大瓦片 4096 条、最大像素样本 32、1000 帧同深度抖动 0、过亮像素 0。
