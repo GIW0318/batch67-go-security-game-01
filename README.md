@@ -16,3 +16,25 @@
 ```bash
 go test ./...
 ```
+
+## 动态安全验收
+
+```bash
+# 15 个既有契约测试 + 6 个安全回归/边界测试
+go test ./... -count=1
+
+# 全量、3 轮 race、5 轮 10 万攻击、10 轮并发边界、benchmark 与 pprof/trace
+./scripts/verify_security.sh
+
+# 临时副本中复现网络绑定、序列窗口、并发原子提交三类闸门失效
+./scripts/run_mutation_repro.sh
+```
+
+当前沙箱的默认 Go 缓存目录只读时，可为命令设置：
+
+```bash
+export GOCACHE=/tmp/uid74295-go-cache
+export GOPATH=/tmp/uid74295-gopath
+```
+
+量化结果、变异日志、pprof 与 trace 索引见 `artifacts/verification/REPORT.md`。
