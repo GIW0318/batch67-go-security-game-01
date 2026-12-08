@@ -1,0 +1,35 @@
+*** Begin Patch
+*** Update File: dpop_proof_replay_gate.go
+@@
+ 	g.mu.Lock()
+ 	defer g.mu.Unlock()
+ 
++	g.ensureMapsLocked()
++
+ 	if _, exists := g.keys[keyID]; exists {
+ 		return DPoPKey{}, ErrKeyExists
+ 	}
+@@
+ func (g *DPoPProofGate) CacheTrace() CacheTrace {
+ 	g.mu.Lock()
+ 	defer g.mu.Unlock()
++	g.ensureMapsLocked()
+ 	return CacheTrace{
+@@
+ }
++
++// ensureMapsLocked lazily initializes the maps so a zero-value gate
++// (DPoPProofGate{}) is safe to use without NewDPoPProofGate. The caller must
++// hold g.mu.
++func (g *DPoPProofGate) ensureMapsLocked() {
++	if g.keys == nil {
++		g.keys = make(map[string]DPoPKey)
++	}
++	if g.nonces == nil {
++		g.nonces = make(map[string]DPoPNonce)
++	}
++	if g.jtis == nil {
++		g.jtis = make(map[string]jtiRecord)
++	}
++}
+*** End Patch

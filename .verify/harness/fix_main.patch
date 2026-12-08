@@ -1,0 +1,14 @@
+*** Begin Patch
+*** Update File: main.go
+@@
+ 	"os"
+ 	"path/filepath"
++	"sync"
+ 	"time"
+@@
+-	var churnWG syncWaitGroup
++	var churnWG sync.WaitGroup
+@@
+-		tk := newTicker(2 * time.Millisecond)
++		tk := time.NewTicker(2 * time.Millisecond)
+*** End Patch

@@ -1,0 +1,17 @@
+*** Begin Patch
+*** Update File: engine.go
+@@
+ import (
++	"errors"
+ 	"fmt"
+ 	"runtime/debug"
+ 	"sync"
+ 	"sync/atomic"
+@@
+ 	for _, t := range targets {
+-		if errorsIs(err, t) {
++		if errors.Is(err, t) {
+ 			return true
+ 		}
+ 	}
+*** End Patch

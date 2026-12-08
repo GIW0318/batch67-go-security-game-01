@@ -1,0 +1,12 @@
+*** Begin Patch
+*** Update File: dpop_proof_replay_gate.go
+@@
+ 	g.mu.Lock()
+ 	defer g.mu.Unlock()
+ 
++	g.ensureMapsLocked()
++
+ 	if _, exists := g.keys[keyID]; exists {
+ 		return DPoPKey{}, ErrKeyExists
+ 	}
+*** End Patch

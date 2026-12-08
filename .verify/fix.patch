@@ -1,0 +1,12 @@
+*** Begin Patch
+*** Update File: .verify/dpop_new.go
+@@
+-	if err := prevalidateProof(proof, method, targetURL, accessToken, g.cfg); err != nil {
++	if err := prevalidateProof(proof, method, targetURL, accessToken, now, g.cfg); err != nil {
+@@
+-func prevalidateProof(proof DPoPProof, method, targetURL, accessToken string, cfg DPoPConfig) error {
++func prevalidateProof(proof DPoPProof, method, targetURL, accessToken string, now int64, cfg DPoPConfig) error {
+@@
+-	if !proofTimeAcceptable(proof.IAT, cfg) {
++	if !proofTimeAcceptable(proof.IAT, now, cfg) {
+*** End Patch

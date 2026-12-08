@@ -1,0 +1,7 @@
+*** Begin Patch
+*** Update File: cache.go
+@@
+ 	"os"
++	"sync"
+ 	"time"
+*** End Patch

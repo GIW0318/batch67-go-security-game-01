@@ -1,0 +1,27 @@
+*** Begin Patch
+*** Update File: dpop_proof_replay_gate.go
+@@
+ 		jtis:   make(map[string]jtiRecord),
+ 	}
+ }
+ 
++// ensureMapsLocked lazily initializes the maps so a zero-value gate
++// (DPoPProofGate{}) is safe to use without NewDPoPProofGate. The caller
++// must hold g.mu.
++func (g *DPoPProofGate) ensureMapsLocked() {
++	if g.keys == nil {
++		g.keys = make(map[string]DPoPKey)
++	}
++	if g.nonces == nil {
++		g.nonces = make(map[string]DPoPNonce)
++	}
++	if g.jtis == nil {
++		g.jtis = make(map[string]jtiRecord)
++	}
++}
++
+ // Config returns the configured windows and cache limit.
+ func (g *DPoPProofGate) Config() DPoPConfig {
+ 	return g.cfg
+ }
+*** End Patch

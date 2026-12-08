@@ -1,0 +1,13 @@
+*** Begin Patch
+*** Update File: engine.go
+@@
+-	mutations := []struct {
++	type mutation struct {
+ 		name   string
+ 		method string
+ 		target string
+ 		tok    string
+ 	}{
++	mutations := []mutation{
+ 		{"method-get", "GET", apiURL, token},
+*** End Patch

@@ -1,0 +1,17 @@
+*** Begin Patch
+*** Update File: buggy.go
+@@
+ import (
++	"fmt"
+ 	"runtime"
+ 	"sync"
+ 	"sync/atomic"
+@@
+-	value := fmtSprintf("buggy-nonce-%d", seq)
++	value := fmt.Sprintf("buggy-nonce-%d", seq)
+@@
+-// fmtSprintf is a tiny indirection so buggy.go keeps imports explicit.
+-func fmtSprintf(format string, args ...any) string {
+-	return sprintf(format, args...)
+-}
+*** End Patch
