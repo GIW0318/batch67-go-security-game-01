@@ -1,0 +1,6 @@
+.gocache/
+.gotmp/
+.gopath/
+.verify/acceptance/acceptance
+.verify/acceptance/acceptance-race
+*.test
