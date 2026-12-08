@@ -16,3 +16,17 @@
 ```bash
 go test ./...
 ```
+
+当前隔离环境的默认 Go 缓存目录只读，复验时使用可写缓存：
+
+```bash
+export GOCACHE=/tmp/wall-go-cache
+export GOPATH=/tmp/wall-go-path
+go test ./...
+```
+
+完整阈值、重复、race、128 万操作压测、pprof 与 trace 复验：
+
+```bash
+bash artifacts/run-verification.sh
+```
