@@ -2,10 +2,12 @@ package task
 
 import (
 	"errors"
+	"math/big"
 	"sync"
-)
+	"time"
 
-var errNotImplemented = errors.New("not implemented")
+	"gsb/batch67-go-safety-auth-01/internal/srpwire"
+)
 
 // Errors reported while registering verifiers and while carrying one
 // handshake through public value validation, mutual proofs and session
@@ -87,23 +89,55 @@ type SrpStats struct {
 	Unlocks    int
 }
 
+type accountRecord struct {
+	credential     Credential
+	failedAttempts int
+}
+
+type handshakeRecord struct {
+	handshake    Handshake
+	serverSecret *big.Int
+	sessionKey   []byte
+	createdAt    time.Time
+	finishedAt   time.Time
+}
+
 // SrpVerifierExchange owns registered verifiers, per-account attempt budgets
 // and the handshakes that have not been closed.
 type SrpVerifierExchange struct {
-	cfg   SrpConfig
-	epoch int
-	mu    sync.Mutex
+	cfg          SrpConfig
+	group        *srpwire.Group
+	groupErr     error
+	mu           sync.Mutex
+	epoch        int
+	accounts     map[string]*accountRecord
+	generations  map[string]map[int]Credential
+	bindings     map[string]map[int][]byte
+	attempts     map[string]map[int]int
+	pending      map[string]int
+	handshakes   map[string]*handshakeRecord
+	aborted      map[string]time.Time
+	abortedOrder []string
+	abortedHead  int
+	stats        SrpStats
 }
 
 // NewSrpVerifierExchange builds an empty verifier registry.
 func NewSrpVerifierExchange(cfg SrpConfig) *SrpVerifierExchange {
-	return &SrpVerifierExchange{cfg: cfg}
-}
-
-// FingerprintGroup derives the deterministic fingerprint of one safe-prime
-// group from its prime and generator.
-func FingerprintGroup(prime, generator string) (string, error) {
-	return "", errNotImplemented
+	group, groupErr := srpwire.ParseGroup(cfg.Prime, cfg.Generator, cfg.ModulusBits)
+	return &SrpVerifierExchange{
+		cfg:          cfg,
+		group:        group,
+		groupErr:     groupErr,
+		accounts:     make(map[string]*accountRecord),
+		generations:  make(map[string]map[int]Credential),
+		bindings:     make(map[string]map[int][]byte),
+		attempts:     make(map[string]map[int]int),
+		pending:      make(map[string]int),
+		handshakes:   make(map[string]*handshakeRecord),
+		aborted:      make(map[string]time.Time),
+		abortedOrder: make([]string, 0),
+	}
 }
 
 // Config returns the group parameters and budgets the registry was built with.
@@ -111,78 +145,36 @@ func (e *SrpVerifierExchange) Config() SrpConfig {
 	return e.cfg
 }
 
+// FingerprintGroup derives the deterministic fingerprint of one group.
+func FingerprintGroup(prime, generator string) (string, error) {
+	group, err := srpwire.ParseGroup(prime, generator, 0)
+	if err != nil {
+		return "", ErrGroupParams
+	}
+	return group.Fingerprint, nil
+}
+
 // SetEpoch moves the logical time window used for attempt budgets.
 func (e *SrpVerifierExchange) SetEpoch(epoch int) {
+	e.mu.Lock()
 	e.epoch = epoch
+	e.mu.Unlock()
 }
 
-// Register derives a new verifier generation for the account. Registering an
-// account again retires the previous generation immediately.
-func (e *SrpVerifierExchange) Register(account, password string) (Credential, error) {
-	return Credential{}, errNotImplemented
-}
-
-// Credential returns a copy of one account's verifier record.
+// Credential returns a copy of one account's current verifier record.
 func (e *SrpVerifierExchange) Credential(account string) (Credential, bool) {
-	return Credential{}, false
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	record, ok := e.accounts[account]
+	if !ok {
+		return Credential{}, false
+	}
+	return record.credential, true
 }
 
-// BeginHandshake validates the terminal public value against the group and the
-// registered generation, then issues the server public value and the
-// scrambling value. Every call consumes one attempt from the account budget.
-func (e *SrpVerifierExchange) BeginHandshake(account string, generation int, clientPublic string, fingerprint string) (Handshake, error) {
-	return Handshake{}, errNotImplemented
-}
-
-// ClientProof builds the terminal proof from the password, the client secret
-// and the handshake transcript.
-func (e *SrpVerifierExchange) ClientProof(handshakeID, password, clientSecret string) ([]byte, error) {
-	return nil, errNotImplemented
-}
-
-// VerifyClient checks the terminal proof in constant time and returns the
-// server proof when it matches.
-func (e *SrpVerifierExchange) VerifyClient(handshakeID string, proof []byte) ([]byte, error) {
-	return nil, errNotImplemented
-}
-
-// VerifyServer checks the server proof of one handshake.
-func (e *SrpVerifierExchange) VerifyServer(handshakeID string, proof []byte) error {
-	return errNotImplemented
-}
-
-// SessionKey returns a copy of the derived session key of a ready handshake.
-func (e *SrpVerifierExchange) SessionKey(handshakeID string) ([]byte, error) {
-	return nil, errNotImplemented
-}
-
-// Handshake returns a copy of one handshake record.
-func (e *SrpVerifierExchange) Handshake(handshakeID string) (Handshake, bool) {
-	return Handshake{}, false
-}
-
-// Abort closes one handshake and releases its pending slot. Repeated aborts
-// are accepted.
-func (e *SrpVerifierExchange) Abort(handshakeID string) error {
-	return errNotImplemented
-}
-
-// UnlockAccount clears the attempt budget of one account.
-func (e *SrpVerifierExchange) UnlockAccount(account string) error {
-	return errNotImplemented
-}
-
-// Stats reports accounts, handshakes, sessions, failures and unlocks.
+// Stats returns a consistent copy of all registry counters.
 func (e *SrpVerifierExchange) Stats() SrpStats {
-	return SrpStats{}
-}
-
-// Snapshot exports verifiers, generations, attempt counters and the epoch.
-func (e *SrpVerifierExchange) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
-}
-
-// Restore replaces the whole registry state from a snapshot.
-func (e *SrpVerifierExchange) Restore(data []byte) error {
-	return errNotImplemented
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.stats
 }

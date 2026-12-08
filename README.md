@@ -16,3 +16,19 @@
 ```bash
 go test ./...
 ```
+
+## 验收复现
+
+```bash
+bash scripts/run_acceptance.sh
+```
+
+脚本会依次执行普通测试、`-count=20` 重复测试、`-race` 测试，构建压测器并运行 50,000 次混合登录：500 个账号、96 个 worker、每账号 120 次/分钟 pacing、RFC 3526 2048 位群。
+
+最终 JSON 判定写入 `artifacts/load-50000-acceptance.json`，CPU/heap profile 与 trace 写入 `artifacts/`。验收要求 `mismatchKeys`、`staleAccepted`、`falseReject`、`unexpected`、`panics` 均为 0，且 p99 ≤ 50ms、单账号 60 秒滑动窗口 ≤ 120、RSS ≤ 256MB。
+
+需要隔离 Go 缓存时可使用：
+
+```bash
+GOCACHE=/tmp/gsb-gocache GOPATH=/tmp/gsb-gopath bash scripts/run_acceptance.sh
+```
