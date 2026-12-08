@@ -5,8 +5,6 @@ import (
 	"sync"
 )
 
-var errNotImplemented = errors.New("not implemented")
-
 // Errors reported while encoding blocks, decoding them and committing the
 // stream.
 var (
@@ -40,6 +38,10 @@ type EncodedBlock struct {
 	Coeffs    []int32
 	Bytes     int
 	Checksum  uint32
+
+	// coeffShift is the power-of-two denominator for Coeffs. Zero means that
+	// Coeffs are already integer predictor coefficients.
+	coeffShift int
 }
 
 // BlockHeader is the committed summary of one block.
@@ -68,6 +70,17 @@ type PackStats struct {
 type LpcResidualPack struct {
 	cfg PackConfig
 	mu  sync.Mutex
+
+	nextIndex      int
+	terminated     bool
+	headers        []BlockHeader
+	encodedCalls   int
+	committedCount int
+	rawBlocks      int
+	packedBlocks   int
+	sampleTotal    int64
+	byteTotal      int64
+	rejectedCount  int
 }
 
 // NewLpcResidualPack builds an empty packer with the given configuration.
@@ -78,61 +91,4 @@ func NewLpcResidualPack(cfg PackConfig) *LpcResidualPack {
 // Config returns the configuration the packer was built with.
 func (p *LpcResidualPack) Config() PackConfig {
 	return p.cfg
-}
-
-// EncodeBlock selects a predictor, packs the residuals into segments and falls
-// back to raw storage when packing would not shorten the block.
-func (p *LpcResidualPack) EncodeBlock(index int, samples []int32) (EncodedBlock, error) {
-	return EncodedBlock{}, errNotImplemented
-}
-
-// DecodeBlock reconstructs the original samples of one block and verifies its
-// checksum.
-func (p *LpcResidualPack) DecodeBlock(b EncodedBlock) ([]int32, error) {
-	return nil, errNotImplemented
-}
-
-// Commit appends one encoded block to the stream in block order.
-func (p *LpcResidualPack) Commit(b EncodedBlock) error {
-	return errNotImplemented
-}
-
-// Blocks returns the committed block headers in stream order.
-func (p *LpcResidualPack) Blocks() []BlockHeader {
-	return nil
-}
-
-// NextIndex returns the index expected by the next Commit call.
-func (p *LpcResidualPack) NextIndex() int {
-	return 0
-}
-
-// Terminated reports whether a checksum failure stopped the stream.
-func (p *LpcResidualPack) Terminated() bool {
-	return false
-}
-
-// Checksum returns the block checksum of the given samples.
-func (p *LpcResidualPack) Checksum(samples []int32) uint32 {
-	return 0
-}
-
-// Stats reports encoded, committed, raw, packed, sample and byte totals.
-func (p *LpcResidualPack) Stats() PackStats {
-	return PackStats{}
-}
-
-// ResetStream clears the committed blocks, the cursor and the counters.
-func (p *LpcResidualPack) ResetStream() error {
-	return errNotImplemented
-}
-
-// Snapshot exports the cursor, the terminated flag and the committed headers.
-func (p *LpcResidualPack) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
-}
-
-// Restore replaces the whole packer stream state from a snapshot.
-func (p *LpcResidualPack) Restore(data []byte) error {
-	return errNotImplemented
 }
