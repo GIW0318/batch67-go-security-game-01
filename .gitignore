@@ -1,0 +1,10 @@
+# Test binaries produced by profiled `go test` invocations in this toolchain
+*.test
+/verification.test
+
+# Local Go caches
+.gocache/
+
+# Editor/OS noise
+*.swp
+.DS_Store
