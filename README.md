@@ -16,3 +16,20 @@
 ```bash
 go test ./...
 ```
+
+## 实现与附加验证
+
+核心实现位于 `glyph_cache_phase.go`：五元组 `(Font,Size,Glyph,PhaseX,PhaseY)`
+精确主键、quarter 相位桶与二维相位隔离、页/槽单调世代、帧水位 + 懒回收、
+按调用预算的 FIFO 光栅队列、确定性的“精确 → 已排队占位 → 最近相位 →
+回退链 → 入队占位”解析顺序，以及锁内拷贝 DTO / 锁外编码的原子快照。
+
+- `go test ./...`：题面 `tests/` 15 例 + `verify/acceptance_test.go` 8 个
+  严格回归（相位矩阵、字号/二维隔离、最近邻暴力 oracle、回退不抖动、
+  世代回收、2ms 延迟门、多路并发混合负载、快照往返）。
+- `go test -bench=. -benchmem ./verify/`：`Request` 热路径与 1024 请求
+  排版帧基准。
+- `go run ./verify/harness`：60 项验收检查（负面对照、双目标阈值、
+  30s 浸泡可用 `GLYPH_STRESS_SECONDS=30`，产物目录可用 `GLYPH_ART_DIR`
+  覆盖；同时生成 `artifacts/cpu-glyph.prof` 与 `artifacts/trace-glyph.out`）。
+- 本轮运行证据见 `artifacts/evidence/` 与 `artifacts/VERIFICATION_RUN2.md`。
