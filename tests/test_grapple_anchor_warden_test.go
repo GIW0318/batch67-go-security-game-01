@@ -258,9 +258,19 @@ func TestDetachKeepsVelocityAndCooldown(t *testing.T) {
 	if got := w.CooldownRemaining(); got != 25 {
 		t.Fatalf("cooldown remaining at frame 5 = %d, want 25", got)
 	}
-	mustFire(t, w, 30, 1, 0)
+	again := mustFire(t, w, 30, 1, 0)
+	if again.AnchorID != "A" || again.CooldownUntil != 60 {
+		t.Fatalf("fire after cooldown = %+v, want anchor A with cooldown until 60", again)
+	}
+	second, err := w.Detach("manual")
+	if err != nil {
+		t.Fatalf("second Detach after cooldown expired failed: %v", err)
+	}
+	if second.Reason != "manual" || second.Broke || second.Velocity != (impl.Velocity{X: 12, Y: -4}) {
+		t.Fatalf("second detach report = %+v, want manual release keeping the velocity", second)
+	}
 	if _, err := w.Detach("manual"); !errors.Is(err, impl.ErrNotAttached) {
-		t.Fatalf("second detach error = %v, want ErrNotAttached", err)
+		t.Fatalf("third detach error = %v, want ErrNotAttached", err)
 	}
 }
 
