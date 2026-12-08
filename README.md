@@ -16,3 +16,13 @@
 ```bash
 go test ./...
 ```
+
+运行时验收（默认测试会跳过重负载项）：
+
+```bash
+GSB_ACCEPTANCE=1 go test ./tests -run TestAcceptance -count=3 -shuffle=on -v
+GSB_ACCEPTANCE=1 go test -race ./tests -run TestAcceptance -count=1 -v
+```
+
+其中包含 50 万次历史密钥/跨用户/跨机器/服务账户混合解密、200 次轮换预算、
+32 路并发在线混跑、复制密文跨实例拒绝、空值与重复迁移、最大 tick 饱和边界。
