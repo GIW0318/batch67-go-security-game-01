@@ -186,7 +186,10 @@ func TestPerEyeVisibility(t *testing.T) {
 	if mask != 2 {
 		t.Fatalf("mask = %d, want the right view bit only", mask)
 	}
-	if err := s.SetCamera(1, translateXMat(-0.5)); err != nil {
+	if err := s.SetCamera(1, identityMat()); err != nil {
+		t.Fatalf("SetCamera failed: %v", err)
+	}
+	if err := s.SetCamera(0, translateXMat(0.5)); err != nil {
 		t.Fatalf("SetCamera failed: %v", err)
 	}
 	mask, err = s.CullSphere("left-edge")
@@ -488,6 +491,9 @@ func TestStatsCounts(t *testing.T) {
 	if err := s.SetCamera(0, translateXMat(-3)); err != nil {
 		t.Fatalf("SetCamera failed: %v", err)
 	}
+	if err := s.SetCamera(1, translateXMat(-3)); err != nil {
+		t.Fatalf("SetCamera failed: %v", err)
+	}
 	report, err := s.BuildCommands()
 	if err != nil {
 		t.Fatalf("second BuildCommands failed: %v", err)
@@ -499,7 +505,7 @@ func TestStatsCounts(t *testing.T) {
 	if stats.Builds != 2 || stats.Commands != 0 || stats.Culled != 2 || stats.Instances != 2 {
 		t.Fatalf("stats after the second build = %+v", stats)
 	}
-	if stats.Generation != 3 {
-		t.Fatalf("generation = %d, want 3", stats.Generation)
+	if stats.Generation != 4 {
+		t.Fatalf("generation = %d, want 4", stats.Generation)
 	}
 }
