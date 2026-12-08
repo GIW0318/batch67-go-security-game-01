@@ -1,0 +1,5 @@
+*.test
+/idnlab
+/cmd/idnlab/idnlab
+/.gocache/
+/.gopath/
