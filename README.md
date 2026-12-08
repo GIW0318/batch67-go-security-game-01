@@ -17,3 +17,20 @@
 ```bash
 go test ./...
 ```
+
+## 真实运行验收（压测 / 时间窗采样 / 追踪）
+
+实现见 `sae_commit_exchange.go`；新增 16 个边界契约用例 `validation/contract/`、
+10 万混合请求与时间窗采样程序 `validation/sae_acceptance/`、一键流水线
+`validation/run_validation.sh`，完整数据与结论见 `validation/ACCEPTANCE_REPORT.md`。
+
+```bash
+bash validation/run_validation.sh
+# 或单独运行 10 万混合验收：
+go run ./validation/sae_acceptance --attacks 100000 --workers 32 \
+  --events-per-worker 250 --outdir validation/runs
+```
+
+实测（本机 16 线程）：单冷时间窗群元素运算 21 次（阈值 32）、温窗峰值 10 次；
+串行关联约 3.97e5/s（基线 1000/s）；10 万混合请求误接受 0、拒绝率 100%；
+`-race` 下官方用例、契约用例与 2 万并发采样均无竞争，无崩溃/死锁/泄漏。

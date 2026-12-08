@@ -1,0 +1,271 @@
+{
+  "started_at": "2026-12-09T03:46:38.514111623+08:00",
+  "finished_at": "2026-12-09T03:46:38.716131235+08:00",
+  "go_version": "6.18.58.1-microsoft-standard-WSL2",
+  "cpus": 16,
+  "args": {
+    "associations": 20000,
+    "attacks": 100000,
+    "baseline_rate": 1000,
+    "events_per_worker": 250,
+    "workers": 32
+  },
+  "goal1_benchmark": {
+    "associations": 20000,
+    "serial_elapsed_ms": 50.416,
+    "serial_associations_per_second": 396692.4025490898,
+    "concurrent_associations_per_second": 346352.63058373047,
+    "concurrent_workers": 32,
+    "baseline_associations_per_second": 1000,
+    "serial_group_ops_total": 10,
+    "serial_max_group_ops_per_window": 10,
+    "group_ops_threshold_per_window": 32,
+    "ops_threshold_met": true,
+    "rate_threshold_met": true
+  },
+  "goal1_window_sampling": {
+    "cold_residues_probed": 22,
+    "cold_group_ops_single_window": 21,
+    "cold_threshold": 32,
+    "cold_threshold_met": true,
+    "sweep_windows": 30,
+    "sweep_associations": 480,
+    "sweep_max_group_ops_per_window": 10,
+    "sweep_threshold": 32,
+    "sweep_threshold_met": true,
+    "samples": [
+      {
+        "window": 0,
+        "associations": 16,
+        "group_ops_delta": 10
+      },
+      {
+        "window": 1,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 2,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 3,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 4,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 5,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 6,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 7,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 8,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 9,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 10,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 11,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 12,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 13,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 14,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 15,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 16,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 17,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 18,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 19,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 20,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 21,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 22,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 23,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 24,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 25,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 26,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 27,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 28,
+        "associations": 16,
+        "group_ops_delta": 0
+      },
+      {
+        "window": 29,
+        "associations": 16,
+        "group_ops_delta": 0
+      }
+    ]
+  },
+  "goal2_serial_100k": {
+    "total": 100000,
+    "planned_by_category": {
+      "bad_element": 25000,
+      "bad_group": 10000,
+      "commit_replacement": 15000,
+      "cross_token": 25000,
+      "expired_token": 10000,
+      "reused_token": 15000
+    },
+    "rejected_by_category": {
+      "bad_element": 25000,
+      "bad_group": 10000,
+      "commit_replacement": 15000,
+      "cross_token": 25000,
+      "expired_token": 10000,
+      "reused_token": 15000
+    },
+    "dropped": 100000,
+    "misaccepted": 0,
+    "wrong_expected_kind": 0,
+    "drop_rate": 1,
+    "error_kinds": {
+      "bad_element": 34000,
+      "commit_conflict": 6000,
+      "token_expired": 10000,
+      "token_mismatch": 25000,
+      "token_reused": 15000,
+      "unknown_group": 5000,
+      "weak_group": 5000
+    },
+    "misaccepted_examples": [],
+    "wrong_kind_examples": [],
+    "control_cross_owner_redeemed": 1,
+    "replacement_pools": 200,
+    "replacement_originals_completed": 200,
+    "legit_control_completed": 2000
+  },
+  "concurrency_duplicate_and_replacement": {
+    "groups": 200,
+    "fanout": 16,
+    "success": 200,
+    "reused": 3000,
+    "other_errors": 0,
+    "panics": 0,
+    "exact_one_winner_per_group": true,
+    "replacement_race_groups": 100,
+    "replacement_race_rejected": 1600,
+    "replacement_race_originals_completed": 100,
+    "replacement_race_panics": 0
+  },
+  "concurrency_mixed": {
+    "events": 8000,
+    "accepted_valid": 3000,
+    "malicious_accepted": 0,
+    "malicious_dropped": 5000,
+    "unexpected_valid_errors": 0,
+    "panics": 0
+  },
+  "concurrency_window_flip": {
+    "events": 8000,
+    "associated": 7923,
+    "expired_window_boundary": 77,
+    "other_errors": 0,
+    "panics": 0,
+    "clock_flips": 35
+  },
+  "concurrency_reconnect_churn": {
+    "reconnect_cycles": 320,
+    "errors": 0,
+    "panics": 0,
+    "final_associated": 32,
+    "workers": 32,
+    "rounds_per_worker": 10
+  },
+  "goroutines_start": 3,
+  "goroutines_end_after_gc": 3,
+  "heap_alloc_mb_after_gc": 3.7318954467773438,
+  "trace_path": "validation/runs/trace-1796759198514111623.jsonl",
+  "report_path": "",
+  "pass": true,
+  "failures": []
+}
