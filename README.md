@@ -16,3 +16,16 @@
 ```bash
 go test ./...
 ```
+
+## 验收与复现
+
+```bash
+bash scripts/verify_jump.sh
+bash scripts/run_mutation_checks.sh
+go test . -run '^TestMixedRequestAcceptanceTenThousand$' -count=1 -v
+go test -race ./... -count=1
+go run ./cmd/jumpverify trace -out /tmp/jump-trace.jsonl
+go run ./cmd/jumpverify pressure -n 1000000
+```
+
+严格目标一配置使用 `BufferFrames: 4`，并断言落地帧（脚本中的第 9 帧）同帧消费两帧前的缓冲、速度恢复为 `JumpImpulse` 且缓冲/宽限清零。目标二的固定种子 10,000 次混合负载断言 `OutsideWindowJumps=0`、`ForbiddenDeferred=0`、`AirOverLimit=0`；另有 20 个种子、公开 `BufferFrames: 6` 兼容负载、50 轮 race 并发和六组缺陷变异对照。

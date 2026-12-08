@@ -307,7 +307,7 @@ func TestRestoreRejectsMalformedSnapshot(t *testing.T) {
 	if err := b.Restore(nil); !errors.Is(err, impl.ErrBadSnapshot) {
 		t.Fatalf("nil restore error = %v, want ErrBadSnapshot", err)
 	}
-	if b.Velocity() != 20 || b.Frame() != 0 || !b.Grounded() {
+	if b.Velocity() != 20 || b.Frame() != 0 || b.Grounded() {
 		t.Fatalf("state after bad restore velocity/frame/grounded = %d/%d/%v, want 20/0/false",
 			b.Velocity(), b.Frame(), b.Grounded())
 	}
