@@ -38,7 +38,8 @@ func mustHeartbeat(t *testing.T, l *impl.WatchtimeDropLedger, hb impl.Heartbeat)
 func unlockAccount(t *testing.T, l *impl.WatchtimeDropLedger, account string) {
 	t.Helper()
 	mustHeartbeat(t, l, heartbeat(account, "sess-1", 1, 0))
-	mustHeartbeat(t, l, heartbeat(account, "sess-1", 2, 10))
+	mustHeartbeat(t, l, heartbeat(account, "sess-1", 2, 5))
+	mustHeartbeat(t, l, heartbeat(account, "sess-1", 3, 10))
 }
 
 func TestConfigAndActivityValidation(t *testing.T) {
@@ -311,7 +312,9 @@ func TestRestoreRejectsMalformed(t *testing.T) {
 }
 
 func TestStatsCounters(t *testing.T) {
-	l := newLedger(dropConfig())
+	cfg := dropConfig()
+	cfg.MaxIntervalMinutes = 10
+	l := newLedger(cfg)
 	mustHeartbeat(t, l, heartbeat("p1", "s1", 1, 0))
 	mustHeartbeat(t, l, heartbeat("p1", "s1", 2, 10))
 	mustHeartbeat(t, l, heartbeat("p1", "s1", 2, 10))
