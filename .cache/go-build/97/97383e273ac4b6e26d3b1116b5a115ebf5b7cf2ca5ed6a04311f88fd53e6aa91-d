@@ -1,0 +1,10 @@
+=== RUN   TestDebugClockTmp
+first ch={SessionID:sid_7100c1c8191322ef924a19eb4483420b Nonce:nonce_00a35452f73d582a6b2baf0319cbf006 Steps:[turn-right look-up look-down] IssuedAt:2026-11-04 07:30:00 +0000 UTC ExpiresAt:2026-11-04 07:32:00 +0000 UTC} err=<nil>
+before eval now=2026-11-04 07:33:00 +0000 UTC
+eval err=session lifetime exhausted state={SessionID:sid_7100c1c8191322ef924a19eb4483420b UserID:u1 DeviceID:d1 State:6 Quality:0 LivenessScore:0 MatchScore:0 Verdict:expired CalibrationVersion:default ExpiresAt:2026-11-04 07:32:00 +0000 UTC}
+second ch={SessionID:sid_8b4f6ec874412adf1b4c20d50b001686 Nonce:nonce_6842d50cae1b8e0bba7a804f87cebc04 Steps:[turn-left look-up turn-right] IssuedAt:2026-11-04 07:33:00 +0000 UTC ExpiresAt:2026-11-04 07:35:00 +0000 UTC} err=<nil> now=2026-11-04 07:33:00 +0000 UTC
+submit now=2026-11-04 07:34:00 +0000 UTC frame={Step:turn-left CapturedAt:2026-11-04 07:33:00.2 +0000 UTC Texture:90 Depth:90 Motion:90 Quality:90} beforeExpiry=true
+submit err=<nil> state={SessionID:sid_8b4f6ec874412adf1b4c20d50b001686 UserID:u2 DeviceID:d2 State:1 Quality:0 LivenessScore:0 MatchScore:0 Verdict: CalibrationVersion:default ExpiresAt:2026-11-04 07:35:00 +0000 UTC}
+--- PASS: TestDebugClockTmp (0.00s)
+PASS
+ok  	gsb/batch67-go-safety-auth-17	0.002s
