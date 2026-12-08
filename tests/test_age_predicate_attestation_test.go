@@ -404,7 +404,7 @@ func TestStatsCounters(t *testing.T) {
 func TestSnapshotRestorePreservesAttestationState(t *testing.T) {
 	a := newAge(t, defaultAgeConfig())
 	ageRegisterIssuer(t, a, "issuer-1", 2)
-	cred := ageIssue(t, a, "issuer-1", 18, "age-check", 5)
+	cred := ageIssue(t, a, "issuer-1", 18, "age-check", 1)
 	if err := a.RevokeStatus(5); err != nil {
 		t.Fatalf("RevokeStatus failed: %v", err)
 	}
