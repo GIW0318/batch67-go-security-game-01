@@ -1,0 +1,4 @@
+/tests.test
+/otp-acceptance
+*.test
+/cmd/otp-acceptance/otp-acceptance
