@@ -1,0 +1,17 @@
+{"accepted":false,"expected":"timestamp_window","phase":"window_lower_out","result":"timestamp_window","seq":1,"timestamp":-6}
+{"accepted":true,"expected":"accepted","phase":"window_lower_boundary","result":"accepted","seq":2,"timestamp":-5}
+{"accepted":true,"expected":"accepted","phase":"window_upper_boundary_newer","result":"accepted","seq":3,"timestamp":5}
+{"accepted":false,"expected":"timestamp_window","phase":"window_upper_out","result":"timestamp_window","seq":4,"timestamp":6}
+{"accepted":false,"expected":"timestamp_replay","phase":"exact_replay","result":"timestamp_replay","seq":5,"timestamp":5}
+{"accepted":false,"expected":"timestamp_replay","phase":"older_inside_window","result":"timestamp_replay","seq":6,"timestamp":4}
+{"accepted":false,"expected":"timestamp_replay","phase":"shifted_window_boundary_equal_watermark","result":"timestamp_replay","seq":7,"timestamp":5}
+{"accepted":true,"expected":"accepted","phase":"new_upper_boundary","result":"accepted","seq":8,"timestamp":15}
+{"accepted":false,"expected":"timestamp_window","phase":"after_upper_boundary","result":"timestamp_window","seq":9,"timestamp":16}
+{"accepted":true,"completion_order":1,"phase":"concurrent_boundary","result":"accepted","seq":101,"timestamp":3}
+{"accepted":false,"completion_order":2,"phase":"concurrent_boundary","result":"timestamp_window","seq":102,"timestamp":6}
+{"accepted":false,"completion_order":3,"phase":"concurrent_boundary","result":"timestamp_window","seq":103,"timestamp":-6}
+{"accepted":false,"completion_order":4,"phase":"concurrent_boundary","result":"timestamp_replay","seq":104,"timestamp":0}
+{"accepted":true,"completion_order":5,"phase":"concurrent_boundary","result":"accepted","seq":105,"timestamp":5}
+{"accepted":false,"completion_order":6,"phase":"concurrent_boundary","result":"timestamp_replay","seq":106,"timestamp":-5}
+{"accepted":false,"completion_order":7,"phase":"concurrent_boundary","result":"timestamp_replay","seq":107,"timestamp":4}
+{"accepted":false,"completion_order":8,"phase":"concurrent_boundary","result":"timestamp_replay","seq":108,"timestamp":5}

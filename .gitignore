@@ -1,0 +1,5 @@
+.runtime/
+*.test
+*.out
+/cga-acceptance
+/cga-acceptance-race

@@ -1,0 +1,68 @@
+{
+  "started_at": "2026-12-09T01:21:04.144683799+08:00",
+  "finished_at": "2026-12-09T01:21:19.655727553+08:00",
+  "go_version": "6.18.58.1-microsoft-standard-WSL2",
+  "generations": {
+    "count": 2000,
+    "elapsed_ms": 178.91,
+    "addresses_per_second": 11178.800112087592,
+    "baseline_addresses_per_second": 1000,
+    "min_hash_iterations": 1,
+    "median_hash_iterations": 173,
+    "p95_hash_iterations": 783,
+    "p99_hash_iterations": 1147,
+    "max_hash_iterations": 2912,
+    "mean_hash_iterations": 252.521,
+    "total_hash_attempts": 505042,
+    "iterations_at_most_8_count": 58,
+    "iterations_at_most_8_rate": 0.029,
+    "threshold_hash_iterations": 8,
+    "iteration_threshold_met": false,
+    "rate_threshold_met": true
+  },
+  "serial_attack": {
+    "total": 100000,
+    "planned_by_category": {
+      "hash_mismatch": 33333,
+      "replay": 33334,
+      "unauthorized_router": 33333
+    },
+    "dropped": 100000,
+    "misaccepted": 0,
+    "cache_leaks": 0,
+    "drop_rate": 1,
+    "hash_mismatch_rejected": 33333,
+    "replay_rejected": 33334,
+    "unauthorized_router_rejected": 33333,
+    "error_kinds": {
+      "hash_leading_zeros": 33333,
+      "router_unauthorized": 33333,
+      "timestamp_replay": 33334
+    },
+    "misaccepted_examples": [],
+    "verified_counter": 10000,
+    "router_ok_counter": 0
+  },
+  "concurrent_duplicate": {
+    "groups": 200,
+    "fanout": 16,
+    "success": 200,
+    "replay": 3000,
+    "other_errors": 0,
+    "panics": 0,
+    "exact_one_winner_per_group": true
+  },
+  "concurrent_mixed": {
+    "events": 8000,
+    "accepted_valid": 3000,
+    "accepted_authorized_router": 1000,
+    "malicious_accepted": 0,
+    "malicious_dropped": 4000,
+    "unexpected_valid_errors": 0,
+    "panics": 0
+  },
+  "trace_path": "validation/runs/trace-1796750464144683799.jsonl",
+  "report_path": "",
+  "pass": true,
+  "failures": []
+}
