@@ -16,3 +16,11 @@
 ```bash
 go test ./...
 ```
+
+## 实现与运行期验证
+
+- 安全闸门实现：`payment_script_integrity_gate.go`（HMAC-SHA256 规范签名、验签失败隔离只读、清单冻结排序、执行前复核成员/预算/算法/来源/摘要、有界报告环、快照恢复、`sync.RWMutex` 并发安全）。
+- 附加边界与并发验收测试：`verify/acceptance/`（32/65536 边界、攻击矩阵零放行、合法零误拒、race 并发交错、基准）。
+- 真实复现与阈值矩阵：`go run ./verify/repro`（朴素缺陷基线对拍 + 4550 攻击样本 + 合法矩阵，输出 `artifacts/verification/repro-report.json`）。
+- 压测/采样/追踪：`go run ./verify/load -duration=20s -workers=64`（输出 `load-report.json` 与 cpu/mem/mutex/trace 产物）。
+- 一键流水线：`./verify/run_all.sh`。完整数据与根因定位见 `VERIFICATION.md`。
