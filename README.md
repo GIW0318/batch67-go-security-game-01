@@ -16,3 +16,19 @@
 ```bash
 go test ./...
 ```
+
+## 实现与验收
+
+- 门禁实现：`macos_tcc_consent_gate.go`
+- 新增阈值、边界、并发压测与 benchmark：`tests/acceptance/acceptance_test.go`
+- 一键反复验证：`./scripts/run_acceptance.sh`
+- 变异回归校验：`./scripts/mutation_check.sh`
+- 验收报告与原始日志/性能/追踪产物：`artifacts/acceptance/REPORT.md`
+
+脚本会把 Go 构建缓存和临时目录放到 `/tmp` 下的可写路径；也可以显式使用：
+
+```bash
+GOCACHE=/tmp/uid74302-gocache GOTMPDIR=/tmp go test ./...
+```
+
+已验证结果：5 轮 × 100,000 次混合访问零错误放行；64 路并发下单次 Request 最多检查 1 条记录，`MaxPending=64` 高水位为 64；`go test -race`、重复运行、128,000 次长压测、benchmark、pprof 与 `go tool trace` 均通过。
