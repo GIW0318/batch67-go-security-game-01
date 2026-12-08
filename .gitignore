@@ -1,0 +1,9 @@
+# Go build/test artifacts
+*.test
+/gatecheck
+/gatecheck-bin
+*.out
+!artifacts/**/*.out
+
+# local Go caches
+.gocache/
