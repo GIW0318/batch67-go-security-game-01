@@ -1,0 +1,8 @@
+.buildcache/
+.gopath/
+.tmp/
+verify/bin/
+*.test
+*.prof
+artifacts/*.prof
+artifacts/*.trace
