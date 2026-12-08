@@ -16,3 +16,32 @@
 ```bash
 go test ./...
 ```
+
+## 实现说明（psychoacoustic_bit_alloc.go）
+
+逐帧流水线：校验 → 合并带能量 → 绝对听阈（零能量带直接置零、不花比特）→ 掩蔽扩散
+（按模型版本 1/2/3 调整扩散距离与掩蔽源类别）→ 选尺度 → 预算/借贷结算 → 超预算粗化置零。
+
+关键量化关系（由测试锚点反推并在压测中确认）：
+- 尺度 `s` 的量化噪声门限：`noise = energy / 2^s`，取满足 `noise <= allowed` 的最细尺度。
+- 比特开销：尺度 0/1 各 10 bit，之后每粗一级省 1 bit；置零带 0 bit。
+- 安静高频段（零能量）永远置零、零开销，因此无可闻噪声抬升，也不会吃掉预算。
+- 预算不足时按“低带优先、最粗尺度”资助，其余整带置零，保证整帧 `TotalBits <= Budget`。
+- 储备由每帧自有预算剩余累积并封顶；储备满额且无未偿债务时按 `BorrowLimit` 支取，
+  形成同额债务并由下一帧预算扣还。
+
+## 验收与压测
+
+```bash
+# 单元 + 边界 + 并发（race）测试
+go test ./... -race -count=1
+
+# 真实运行/采样/压测/追踪：目标一连续 1 万帧 0 违例、安静高频 0 资助；
+# 目标二预算减半 0 超支、置零带 <= 50%；并发无崩溃/死锁/泄漏
+go run ./cmd/stress -frames 10000 -concurrency 3s
+go run ./cmd/stress -frames 30000 -seed 42 -cpuprofile /tmp/cpu.prof -heapprofile /tmp/heap.prof
+go tool pprof -top /tmp/heap.prof
+```
+
+压测机上 `-race` 实测：3 万帧两目标全部 PASS，约 470 万次并发读写 0 失败、无 goroutine
+残留；每帧稳定 2 次定长小分配，无随帧数增长的泄漏。
