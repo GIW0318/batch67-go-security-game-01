@@ -19,3 +19,13 @@ go test ./...
 ```
 
 测试从模块外部导入实现包：`import impl "gsb/batch67-go-safety-net-13"`。
+
+## 运行时安全验收
+
+除契约测试外，仓库提供真实进程复现、阈值压测、race、pprof 与 trace 流水线：
+
+```bash
+bash scripts/run_fastopen_validation.sh
+```
+
+该脚本运行朴素缺陷模型 `verification/naive`、`acceptance` 阈值程序、并发回归和 benchmark 采样。报告与 profile 写入 `artifacts/validation/<timestamp>/`，固定结果见 `artifacts/validation/final/`；指标映射和单独命令见 `verification/README.md`。当前机器实测常规验收远超 `50000 ops/s`，且地址不符与过期凭据均 `100%` 退回普通握手。
