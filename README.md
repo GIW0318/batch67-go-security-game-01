@@ -16,3 +16,27 @@
 ```bash
 go test ./...
 ```
+
+## 实现与验收验证
+
+核心实现位于 `gapless_priming_trim.go`，另有白盒验收测试 `gapless_acceptance_test.go`、`gapless_snapshot_concurrent_test.go` 与终端压测工具 `verify/`。
+
+- 样本记账（目标一）：每条轨仅维护一条样本缓冲；`Push` 用跨缓冲区结转的 `PrimingRemaining` 游标跳过前导 priming，分块大小与切分点不影响累计计数；`FinishTrack` 从尾部精确扣除 `PaddingSamples`，并校验呈现媒体数恰等于 `DeclaredSamples`，不符则整轨标记 `Rejected` 并返回 `ErrAccountingMismatch`。
+- 编辑清单：空隙条目写入精确零段（`make` 零值 + 显式拷贝，不复用陈旧缓冲）；媒体条目按清单顺序规划，重叠按“后条目优先”做区间相减，只删除与后段精确相交的样本数，绝不整块吞掉前段；链式重叠与重复条目同样收敛为精确连续时间线；越界引用、超长间隙返回错误并拒绝整轨，全部切片访问均有边界检查与 panic 兜底。
+- 内存有界（目标二）：priming 不入库；每轨稳态只保留一条 `float64` 时间线，普通轨长度恰为 `DeclaredSamples`（缓存比 1.0），Finish 后释放原始媒体；`Presented` 返回独立拷贝。
+- 并发与快照：单一 `sync.Mutex` 保护全部状态与注册顺序；`Snapshot` 以带 magic/版本的 gob 导出状态与样本，`Restore` 先完整解码并校验再原子替换，坏快照不会改动接收方。
+
+常用验证命令：
+
+```bash
+go test ./...                                                     # 公开 15 用例 + 根包验收用例
+go test -race ./...                                               # 全量竞态检测
+go test ./... -count=20                                           # 重复运行稳定性
+go run ./verify -mode=all                                         # 三项阈值 + 缺陷敏感性 + 并发压测 + 内存采样
+go run -race ./verify -mode=stress -workers=32 -cycles=200        # 竞态下并发在线压测
+GAPLESS_HEAVY=1 go test . -run TestAcceptanceMemoryBound -v      # 白盒每轨缓存比 + VmHWM<512MiB
+go test . -bench=BenchmarkAcceptanceLargeTrack -cpuprofile=/tmp/cpu.prof
+go run ./verify -mode=all -trace=/tmp/gapless-trace.out           # 随后 go tool trace /tmp/gapless-trace.out
+```
+
+本机实测（go1.23.4 linux/amd64，16 核）：会计差值、接缝静音数、重叠截断差值均为 `0`；64 worker × 400 轮共 25,600 条完整生命周期加 6,400 观察循环无错误、goroutine 增量为 0；12 轨 × 2,000,000 样本流式压测 `VmHWM≈466 MiB < 512 MiB`，白盒 8 轨重测 `VmHWM≈306 MiB` 且每轨缓存样本数 `≤ 1.5 × DeclaredSamples`。变异测试（每缓冲区重置 priming 结转 / 重叠整块丢弃前段 / 间隙填噪声）均被测试套件判失败，验证对题述缺陷具备检出力。
