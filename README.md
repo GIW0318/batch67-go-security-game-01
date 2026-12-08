@@ -16,3 +16,38 @@
 ```bash
 go test ./...
 ```
+
+## 验收与追踪
+
+`go test ./... -count=1` 同时运行官方契约测试、边界/并发测试，以及内置的 20,000 样本门槛测试 `TestAcceptanceMatrixMeetsRequiredThresholds`。
+
+在默认 Go 缓存目录只读的环境中，可显式指定可写缓存：
+
+```bash
+export GOCACHE=/tmp/uid74274-gocache
+export GOPATH=/tmp/uid74274-gopath
+```
+
+复现目标一、目标二和并发稳定性：
+
+```bash
+go test ./... -count=1
+go test -race ./... -count=1
+
+go run ./cmd/smime-acceptance -samples 20000 \
+  -report artifacts/final-acceptance-20k-report.json \
+  -text artifacts/final-acceptance-20k-report.txt
+
+go run ./cmd/smime-trace -out artifacts/final-trace-examples.jsonl
+
+go run ./cmd/smime-stress \
+  -workers 256 -iterations 2000 -messages 64 -refresh-generations 500
+```
+
+验收不变量：
+
+- 每个已注册附件的 `PartID` 都必须出现在 `Signature.CoveredParts`；覆盖外附件在摘要核验前拒绝。
+- 证书有效期按 `Signature.SignedAt` 判断；吊销时间早于或等于签名时间才拒绝，签名后吊销保留 `verified + revokedAfterSigning`。
+- 边界、Content-Type、Transfer-Encoding 使用精确声明比对；CRLF 规范化是确定性的。
+- 缓存按消息 ID 存取，但只在同一 `StatusGeneration` 且快照未过 `ExpiresAt` 时命中；刷新快照会清空缓存。
+- 首次 miss 扫描并计算摘要；同键二次调用走缓存，追踪中 `partsScanned=0`。
