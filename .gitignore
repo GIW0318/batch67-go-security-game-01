@@ -1,0 +1,6 @@
+.gocache/
+.gopath/
+.gotmp/
+.runtime/
+*.test
+coverage.out
