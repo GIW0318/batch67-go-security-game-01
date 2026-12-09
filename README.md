@@ -17,3 +17,22 @@
 ```bash
 go test ./...
 ```
+
+## 并发与验收压测
+
+仓库附带零外部依赖的验收压测命令，覆盖 128 路单胜、四类绑定篡改、60 秒边界、时钟回拨、4096 表上限、幂等复用、p99 延迟、快照原子恢复和混沌交错：
+
+```bash
+go run ./cmd/parstress -out artifacts/par-stress-report.json
+```
+
+需要竞态检测时可运行：
+
+```bash
+go test -race ./... -count=2
+go build -race -o /tmp/parstress-race ./cmd/parstress
+/tmp/parstress-race -winner-rounds 4 -binding-rounds 1 -expiry-rounds 1 \
+  -latency-samples 256 -chaos-duration 750ms
+```
+
+本轮归档的运行日志、变异复现、10 次重复压测汇总和 profile/trace 导出位于 `artifacts/verification/`。当前沙箱默认 Go 缓存目录只读时，可额外设置 `GOCACHE=/tmp/par-go-cache GOPATH=/tmp/par-go-path GOTMPDIR=/tmp`。
