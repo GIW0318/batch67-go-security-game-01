@@ -6,11 +6,6 @@ import (
 	"time"
 )
 
-// errNotImplemented is returned by every skeleton method that carries an
-// error until the admission lease behaviour described by the method comments
-// is implemented.
-var errNotImplemented = errors.New("not implemented")
-
 // Errors reported while registering tenant quotas, issuing and renewing
 // admission leases, tracking in-flight reservations and restoring snapshots.
 var (
@@ -257,15 +252,26 @@ type GateSnapshot struct {
 // one lock, so concurrent callers observe complete state transitions rather
 // than a mixture of old and new generations.
 type TenantAdmissionLeaseGate struct {
-	cfg GateConfig
-	mu  sync.Mutex
+	cfg          GateConfig
+	mu           sync.Mutex
+	quotas       map[string]TenantQuota
+	leases       map[string]AdmissionLease
+	reservations map[string]Reservation
+	nextLeaseID  uint64
+	nextResID    uint64
+	stats        GateStats
 }
 
 // NewTenantAdmissionLeaseGate builds an empty gate with normalised bounds.
 // Until the first quota is registered the gate holds no tenants, no leases
 // and no reservations.
 func NewTenantAdmissionLeaseGate(cfg GateConfig) *TenantAdmissionLeaseGate {
-	return &TenantAdmissionLeaseGate{cfg: cfg.normalized()}
+	return &TenantAdmissionLeaseGate{
+		cfg:          cfg.normalized(),
+		quotas:       make(map[string]TenantQuota),
+		leases:       make(map[string]AdmissionLease),
+		reservations: make(map[string]Reservation),
+	}
 }
 
 // Config returns the effective gate bounds after normalisation.
@@ -283,7 +289,7 @@ func (g *TenantAdmissionLeaseGate) Config() GateConfig {
 // existing reservations remain, but new reservations are refused until
 // enough in-flight units are closed.
 func (g *TenantAdmissionLeaseGate) RegisterTenantQuota(tenant string, limit int64) (TenantQuota, error) {
-	return TenantQuota{}, errNotImplemented
+	return g.registerTenantQuota(tenant, limit)
 }
 
 // AcquireLease issues the tenant's admission lease at req.Now. A blank tenant
@@ -296,7 +302,7 @@ func (g *TenantAdmissionLeaseGate) RegisterTenantQuota(tenant string, limit int6
 // zero in-flight units. Concurrent calls for the same tenant admit exactly
 // one winner; every other caller observes ErrLeaseBusy.
 func (g *TenantAdmissionLeaseGate) AcquireLease(req AcquireLeaseRequest) (AdmissionLease, error) {
-	return AdmissionLease{}, errNotImplemented
+	return g.acquireLease(req)
 }
 
 // RenewLease extends one active lease. The handle must be complete
@@ -310,7 +316,7 @@ func (g *TenantAdmissionLeaseGate) AcquireLease(req AcquireLeaseRequest) (Admiss
 // req.Now as the last renewal instant and increments the renewal count.
 // In-flight units and reservations are unchanged.
 func (g *TenantAdmissionLeaseGate) RenewLease(req RenewLeaseRequest) (AdmissionLease, error) {
-	return AdmissionLease{}, errNotImplemented
+	return g.renewLease(req)
 }
 
 // ReleaseLease returns one active lease to the tenant history. The handle
@@ -324,7 +330,7 @@ func (g *TenantAdmissionLeaseGate) RenewLease(req RenewLeaseRequest) (AdmissionL
 // with the same handle therefore reports ErrLeaseReleased; after a new lease
 // is issued the old handle reports ErrStaleLease.
 func (g *TenantAdmissionLeaseGate) ReleaseLease(req ReleaseLeaseRequest) (AdmissionLease, error) {
-	return AdmissionLease{}, errNotImplemented
+	return g.releaseLease(req)
 }
 
 // Reserve opens one in-flight reservation under an active lease. The handle
@@ -341,7 +347,7 @@ func (g *TenantAdmissionLeaseGate) ReleaseLease(req ReleaseLeaseRequest) (Admiss
 // quota and the lease, increments the open reservation count and never
 // exceeds the configured quota under concurrency.
 func (g *TenantAdmissionLeaseGate) Reserve(req ReserveRequest) (Reservation, error) {
-	return Reservation{}, errNotImplemented
+	return g.reserve(req)
 }
 
 // CommitReservation closes one open reservation as committed at req.Now. The
@@ -355,7 +361,7 @@ func (g *TenantAdmissionLeaseGate) Reserve(req ReserveRequest) (Reservation, err
 // reservation retains the committing instant. A committed reservation never
 // counts against admission capacity again.
 func (g *TenantAdmissionLeaseGate) CommitReservation(req CloseReservationRequest) (Reservation, error) {
-	return Reservation{}, errNotImplemented
+	return g.closeReservation(req, true)
 }
 
 // AbortReservation closes one open reservation as aborted at req.Now without
@@ -364,7 +370,7 @@ func (g *TenantAdmissionLeaseGate) CommitReservation(req CloseReservationRequest
 // the lease exactly once, Committed is unchanged and the capacity becomes
 // available to later reservations. Double abort reports ErrReservationClosed.
 func (g *TenantAdmissionLeaseGate) AbortReservation(req CloseReservationRequest) (Reservation, error) {
-	return Reservation{}, errNotImplemented
+	return g.closeReservation(req, false)
 }
 
 // SweepExpired retires every active lease whose ExpiresAt is at or before
@@ -375,56 +381,56 @@ func (g *TenantAdmissionLeaseGate) AbortReservation(req CloseReservationRequest)
 // leases expired and reservations aborted by this call; a second sweep at the
 // same instant changes nothing and returns zero counts.
 func (g *TenantAdmissionLeaseGate) SweepExpired(now time.Time) (SweepResult, error) {
-	return SweepResult{}, errNotImplemented
+	return g.sweepExpired(now)
 }
 
 // Quota returns one tenant quota by identifier. The boolean is false when the
 // tenant has never been registered.
 func (g *TenantAdmissionLeaseGate) Quota(tenant string) (TenantQuota, bool) {
-	return TenantQuota{}, false
+	return g.getQuota(tenant)
 }
 
 // Quotas returns every registered tenant quota ordered by tenant identifier.
 func (g *TenantAdmissionLeaseGate) Quotas() []TenantQuota {
-	return nil
+	return g.listQuotas()
 }
 
 // Lease returns one admission lease by identifier, including released and
 // expired history. The boolean is false when the identifier is unknown.
 func (g *TenantAdmissionLeaseGate) Lease(leaseID string) (AdmissionLease, bool) {
-	return AdmissionLease{}, false
+	return g.getLease(leaseID)
 }
 
 // Leases returns every retained lease ordered by lease identifier.
 func (g *TenantAdmissionLeaseGate) Leases() []AdmissionLease {
-	return nil
+	return g.listLeases()
 }
 
 // Reservation returns one reservation by identifier, including committed and
 // aborted history. The boolean is false when the identifier is unknown.
 func (g *TenantAdmissionLeaseGate) Reservation(reservationID string) (Reservation, bool) {
-	return Reservation{}, false
+	return g.getReservation(reservationID)
 }
 
 // Reservations returns every retained reservation ordered by reservation
 // identifier.
 func (g *TenantAdmissionLeaseGate) Reservations() []Reservation {
-	return nil
+	return g.listReservations()
 }
 
 // Stats returns the cumulative admission counters.
 func (g *TenantAdmissionLeaseGate) Stats() GateStats {
-	return GateStats{}
+	return g.getStats()
 }
 
 // QuotaCount returns the number of registered tenant quotas.
 func (g *TenantAdmissionLeaseGate) QuotaCount() int {
-	return 0
+	return g.quotaCount()
 }
 
 // ActiveLeaseCount returns the number of leases currently in LeaseActive.
 func (g *TenantAdmissionLeaseGate) ActiveLeaseCount() int {
-	return 0
+	return g.activeLeaseCount()
 }
 
 // Snapshot deep-copies the configuration, quota table, lease history,
@@ -447,7 +453,7 @@ func (g *TenantAdmissionLeaseGate) ActiveLeaseCount() int {
 //	  "stats": {"tenants":n,"activeLeases":n,...}
 //	}
 func (g *TenantAdmissionLeaseGate) Snapshot() (GateSnapshot, error) {
-	return GateSnapshot{}, errNotImplemented
+	return g.createSnapshot()
 }
 
 // Restore validates a snapshot completely and then replaces the whole gate in
@@ -472,5 +478,5 @@ func (g *TenantAdmissionLeaseGate) Snapshot() (GateSnapshot, error) {
 // completes entirely against the old generation before the swap or observes
 // the new generation after it; it can never be split across both.
 func (g *TenantAdmissionLeaseGate) Restore(s GateSnapshot) error {
-	return errNotImplemented
+	return g.restoreSnapshot(s)
 }
