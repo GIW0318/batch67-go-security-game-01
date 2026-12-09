@@ -3,13 +3,10 @@ package task
 import (
 	"encoding/json"
 	"errors"
+	"sort"
 	"sync"
 	"time"
 )
-
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied by the implementer.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported while admitting traffic and moving state between gates.
 var (
@@ -202,33 +199,161 @@ func (b *ClusterRateBudget) Config() Config {
 // Configure re-validates and applies new bounds. Limits that would sit below
 // the usage already booked in the current window are rejected.
 func (b *ClusterRateBudget) Configure(cfg Config) error {
-	return errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.rollLocked()
+	normalized := normalizeBudgetConfig(cfg)
+	if normalized.ClusterLimit < b.clusterUsed {
+		return ErrInvalidArgument
+	}
+	var maxKeyUsed int64
+	for _, rec := range b.keys {
+		if rec.used > maxKeyUsed {
+			maxKeyUsed = rec.used
+		}
+	}
+	if normalized.KeyLimit < maxKeyUsed {
+		return ErrInvalidArgument
+	}
+	if normalized.MaxKeys < len(b.keys) {
+		return ErrInvalidArgument
+	}
+	b.cfg = normalized
+	for _, rec := range b.keys {
+		rec.limit = normalized.KeyLimit
+	}
+	return nil
 }
 
 // Allow admits one unit for one key.
 func (b *ClusterRateBudget) Allow(key string) (Grant, error) {
-	return Grant{}, errNotImplemented
+	return b.AllowN(key, 1)
 }
 
 // AllowN admits n units for one key. Either every unit is booked on both
 // levels or nothing is.
 func (b *ClusterRateBudget) AllowN(key string, n int64) (Grant, error) {
-	return Grant{}, errNotImplemented
+	if key == "" || n <= 0 {
+		return Grant{}, ErrInvalidArgument
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.rollLocked()
+	rec, ok := b.keys[key]
+	if !ok {
+		if len(b.keys) >= b.cfg.MaxKeys {
+			return Grant{}, ErrKeyTableFull
+		}
+		rec = &keyRecord{key: key, limit: b.cfg.KeyLimit, window: b.window}
+		b.keys[key] = rec
+	}
+	b.decisions++
+	if n > rec.limit-rec.used {
+		b.denied++
+		b.deniedKey++
+		rec.denied++
+		return Grant{}, ErrKeyBudget
+	}
+	if n > b.cfg.ClusterLimit-b.clusterUsed {
+		b.denied++
+		b.deniedCluster++
+		rec.denied++
+		return Grant{}, ErrClusterBudget
+	}
+	rec.used += n
+	b.clusterUsed += n
+	b.seq++
+	b.outstanding[b.seq] = grantRecord{key: key, amount: n, window: b.window}
+	b.allowed++
+	rec.allowed++
+	return Grant{
+		Key:              key,
+		Amount:           n,
+		Window:           b.window,
+		Seq:              b.seq,
+		KeyUsed:          rec.used,
+		KeyLimit:         rec.limit,
+		ClusterUsed:      b.clusterUsed,
+		ClusterLimit:     b.cfg.ClusterLimit,
+		ClusterRemaining: b.cfg.ClusterLimit - b.clusterUsed,
+	}, nil
 }
 
 // Refund gives a grant back to the window it was issued in.
 func (b *ClusterRateBudget) Refund(grant Grant) error {
-	return errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if grant.Key == "" || grant.Amount <= 0 {
+		b.rejectedRefunds++
+		return ErrInvalidArgument
+	}
+	b.rollLocked()
+	if grant.Window != b.window {
+		b.rejectedRefunds++
+		return ErrStaleWindow
+	}
+	rec, ok := b.outstanding[grant.Seq]
+	if !ok {
+		b.rejectedRefunds++
+		if b.settled[grant.Seq] {
+			return ErrAlreadyRefunded
+		}
+		return ErrUnknownGrant
+	}
+	if rec.key != grant.Key || rec.amount != grant.Amount {
+		b.rejectedRefunds++
+		return ErrUnknownGrant
+	}
+	delete(b.outstanding, grant.Seq)
+	b.settled[grant.Seq] = true
+	if keyRec, exists := b.keys[rec.key]; exists {
+		keyRec.used -= rec.amount
+		if keyRec.used < 0 {
+			keyRec.used = 0
+		}
+		keyRec.refunded += rec.amount
+	}
+	b.clusterUsed -= rec.amount
+	if b.clusterUsed < 0 {
+		b.clusterUsed = 0
+	}
+	b.refunds++
+	b.refundedAmount += rec.amount
+	return nil
 }
 
 // Advance rolls the window forward and resets both levels.
 func (b *ClusterRateBudget) Advance() (uint64, error) {
-	return 0, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	target := b.windowIndex(b.clock)
+	if target < b.window+1 {
+		target = b.window + 1
+	}
+	b.resetWindowLocked(target)
+	return b.window, nil
 }
 
 // ResetKey clears one key and returns its usage to the cluster.
 func (b *ClusterRateBudget) ResetKey(key string) error {
-	return errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rec, ok := b.keys[key]
+	if !ok {
+		return ErrKeyMissing
+	}
+	b.clusterUsed -= rec.used
+	if b.clusterUsed < 0 {
+		b.clusterUsed = 0
+	}
+	rec.used = 0
+	rec.window = b.window
+	for seq, grant := range b.outstanding {
+		if grant.key == key {
+			delete(b.outstanding, seq)
+		}
+	}
+	return nil
 }
 
 // ClusterState returns the cluster-wide view of the current window.
@@ -280,19 +405,220 @@ func (b *ClusterRateBudget) Window() uint64 {
 
 // SetClock moves the clock used to pick the window.
 func (b *ClusterRateBudget) SetClock(now time.Time) error {
-	return errNotImplemented
+	if now.IsZero() {
+		return ErrInvalidArgument
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.clock = now.UTC()
+	return nil
 }
 
 // Snapshot exports the window, both levels, the key table, outstanding grants
 // and counters.
 func (b *ClusterRateBudget) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	keys := make([]KeyRecord, 0, len(b.keys))
+	for _, rec := range b.keys {
+		keys = append(keys, KeyRecord{
+			Key:      rec.key,
+			Used:     rec.used,
+			Limit:    rec.limit,
+			Window:   rec.window,
+			Allowed:  rec.allowed,
+			Denied:   rec.denied,
+			Refunded: rec.refunded,
+		})
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i].Key < keys[j].Key })
+	outstanding := make([]GrantRecord, 0, len(b.outstanding))
+	for seq, grant := range b.outstanding {
+		outstanding = append(outstanding, GrantRecord{
+			Key:    grant.key,
+			Amount: grant.amount,
+			Window: grant.window,
+			Seq:    seq,
+		})
+	}
+	sort.Slice(outstanding, func(i, j int) bool { return outstanding[i].Seq < outstanding[j].Seq })
+	snap := ClusterSnapshot{
+		Magic:        SnapshotMagic,
+		Version:      SnapshotVersion,
+		Window:       b.window,
+		ClusterUsed:  b.clusterUsed,
+		ClusterLimit: b.cfg.ClusterLimit,
+		KeyLimit:     b.cfg.KeyLimit,
+		WindowNanos:  int64(b.cfg.Window),
+		ClockNanos:   b.clock.UnixNano(),
+		Keys:         keys,
+		Outstanding:  outstanding,
+		Stats:        b.statsLocked(),
+	}
+	data, err := encodeClusterSnapshot(snap)
+	if err != nil {
+		return nil, err
+	}
+	b.snapshotSaves++
+	return data, nil
 }
 
 // Restore validates a snapshot as a whole and replaces the budget state with
 // it.
 func (b *ClusterRateBudget) Restore(data []byte) error {
-	return errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var snap ClusterSnapshot
+	if len(data) == 0 {
+		b.saveFailures++
+		return ErrBadSnapshot
+	}
+	if err := json.Unmarshal(data, &snap); err != nil {
+		b.saveFailures++
+		return ErrBadSnapshot
+	}
+	if err := b.validateSnapshotLocked(&snap); err != nil {
+		b.saveFailures++
+		return err
+	}
+	keys := make(map[string]*keyRecord, len(snap.Keys))
+	for _, rec := range snap.Keys {
+		keys[rec.Key] = &keyRecord{
+			key:      rec.Key,
+			used:     rec.Used,
+			limit:    rec.Limit,
+			window:   rec.Window,
+			allowed:  rec.Allowed,
+			denied:   rec.Denied,
+			refunded: rec.Refunded,
+		}
+	}
+	outstanding := make(map[uint64]grantRecord, len(snap.Outstanding))
+	var maxSeq uint64
+	for _, grant := range snap.Outstanding {
+		outstanding[grant.Seq] = grantRecord{
+			key:    grant.Key,
+			amount: grant.Amount,
+			window: grant.Window,
+		}
+		if grant.Seq > maxSeq {
+			maxSeq = grant.Seq
+		}
+	}
+	b.cfg.ClusterLimit = snap.ClusterLimit
+	b.cfg.KeyLimit = snap.KeyLimit
+	b.cfg.Window = time.Duration(snap.WindowNanos)
+	b.window = snap.Window
+	b.clusterUsed = snap.ClusterUsed
+	b.clock = time.Unix(0, snap.ClockNanos).UTC()
+	b.keys = keys
+	b.outstanding = outstanding
+	if maxSeq > b.seq {
+		b.seq = maxSeq
+	}
+	b.decisions = snap.Stats.Decisions
+	b.allowed = snap.Stats.Allowed
+	b.denied = snap.Stats.Denied
+	b.deniedKey = snap.Stats.DeniedKeyBudget
+	b.deniedCluster = snap.Stats.DeniedCluster
+	b.refunds = snap.Stats.Refunds
+	b.refundedAmount = snap.Stats.RefundedAmount
+	b.rejectedRefunds = snap.Stats.RejectedRefunds
+	b.advancements = snap.Stats.Advancements
+	b.snapshotSaves = snap.Stats.SnapshotSaves
+	b.restores = snap.Stats.SnapshotRestores + 1
+	b.saveFailures = snap.Stats.SnapshotFailures
+	return nil
+}
+
+// validateSnapshotLocked checks a decoded snapshot as a whole; the caller
+// holds the lock. Any mismatch is reported as ErrBadSnapshot.
+func (b *ClusterRateBudget) validateSnapshotLocked(snap *ClusterSnapshot) error {
+	if snap.Magic != SnapshotMagic || snap.Version != SnapshotVersion {
+		return ErrBadSnapshot
+	}
+	if snap.Window == 0 || snap.Stats.Window != snap.Window {
+		return ErrBadSnapshot
+	}
+	if snap.ClusterLimit <= 0 || snap.KeyLimit <= 0 || snap.WindowNanos <= 0 {
+		return ErrBadSnapshot
+	}
+	if snap.ClusterUsed < 0 || snap.ClusterUsed > snap.ClusterLimit {
+		return ErrBadSnapshot
+	}
+	if len(snap.Keys) > b.cfg.MaxKeys {
+		return ErrBadSnapshot
+	}
+	seenKeys := make(map[string]struct{}, len(snap.Keys))
+	var usedSum int64
+	var refundedSum int64
+	for _, rec := range snap.Keys {
+		if rec.Key == "" {
+			return ErrBadSnapshot
+		}
+		if _, dup := seenKeys[rec.Key]; dup {
+			return ErrBadSnapshot
+		}
+		seenKeys[rec.Key] = struct{}{}
+		if rec.Limit <= 0 || rec.Used < 0 || rec.Used > rec.Limit {
+			return ErrBadSnapshot
+		}
+		if rec.Window > snap.Window {
+			return ErrBadSnapshot
+		}
+		usedSum += rec.Used
+		refundedSum += rec.Refunded
+	}
+	if usedSum != snap.ClusterUsed {
+		return ErrBadSnapshot
+	}
+	seenSeqs := make(map[uint64]struct{}, len(snap.Outstanding))
+	for _, grant := range snap.Outstanding {
+		if grant.Seq == 0 {
+			return ErrBadSnapshot
+		}
+		if _, dup := seenSeqs[grant.Seq]; dup {
+			return ErrBadSnapshot
+		}
+		seenSeqs[grant.Seq] = struct{}{}
+		if _, known := seenKeys[grant.Key]; !known {
+			return ErrBadSnapshot
+		}
+		if grant.Amount <= 0 || grant.Window != snap.Window {
+			return ErrBadSnapshot
+		}
+	}
+	if snap.Stats.Allowed+snap.Stats.Denied != snap.Stats.Decisions {
+		return ErrBadSnapshot
+	}
+	if refundedSum != snap.Stats.RefundedAmount {
+		return ErrBadSnapshot
+	}
+	return nil
+}
+
+// rollLocked lazily moves the window to the one the clock points at; the
+// caller holds the lock.
+func (b *ClusterRateBudget) rollLocked() {
+	target := b.windowIndex(b.clock)
+	if target <= b.window {
+		return
+	}
+	b.resetWindowLocked(target)
+}
+
+// resetWindowLocked advances to the target window, clears both usage levels
+// and voids every outstanding grant; the caller holds the lock.
+func (b *ClusterRateBudget) resetWindowLocked(target uint64) {
+	b.window = target
+	b.clusterUsed = 0
+	for _, rec := range b.keys {
+		rec.used = 0
+		rec.window = target
+	}
+	b.outstanding = make(map[uint64]grantRecord)
+	b.settled = make(map[uint64]bool)
+	b.advancements++
 }
 
 // statsLocked builds the counter view; the caller holds the lock.
