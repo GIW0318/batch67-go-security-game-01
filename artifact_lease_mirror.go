@@ -1,14 +1,11 @@
 package task
 
 import (
+	"encoding/json"
 	"errors"
 	"sync"
 	"time"
 )
-
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the artifact lease mirror.
 var (
@@ -22,6 +19,9 @@ var (
 	ErrMirrorLeaseDue       = errors.New("lease expired")
 	ErrMirrorHandleStale    = errors.New("stale lease generation")
 )
+
+// snapshotVersion is the only MirrorSnapshot version Restore accepts.
+const snapshotVersion = 1
 
 // LeaseConfig bounds one mirror.
 type LeaseConfig struct {
@@ -101,6 +101,7 @@ type ArtifactLeaseMirror struct {
 	generation uint64
 	limits     map[string]int64
 	used       map[string]int64
+	active     map[string]int
 	leases     map[string]Lease
 	stats      LeaseStats
 }
@@ -113,6 +114,7 @@ func NewArtifactLeaseMirror(cfg LeaseConfig) *ArtifactLeaseMirror {
 		generation: 1,
 		limits:     make(map[string]int64),
 		used:       make(map[string]int64),
+		active:     make(map[string]int),
 		leases:     make(map[string]Lease),
 	}
 }
@@ -124,76 +126,374 @@ func (m *ArtifactLeaseMirror) Config() LeaseConfig {
 
 // Configure replaces the bounds without touching active leases.
 func (m *ArtifactLeaseMirror) Configure(cfg LeaseConfig) error {
-	return errNotImplemented
+	if cfg.DefaultRepoQuota < 0 || cfg.MaxLeases <= 0 ||
+		cfg.DefaultTTL <= 0 || cfg.MaxTTL <= 0 || cfg.DefaultTTL > cfg.MaxTTL {
+		return ErrInvalidConfig
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cfg = cfg
+	return nil
 }
 
 // SetQuota overrides the byte quota of one repository.
 func (m *ArtifactLeaseMirror) SetQuota(repo string, limit int64) error {
-	return errNotImplemented
+	if repo == "" || limit < 0 {
+		return ErrInvalidArgument
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.limits[repo] = limit
+	return nil
 }
 
 // SetClock sets the clock used for expiry decisions.
 func (m *ArtifactLeaseMirror) SetClock(now time.Time) error {
-	return errNotImplemented
+	if now.IsZero() {
+		return ErrInvalidArgument
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.now = now
+	return nil
 }
 
 // Now reports the clock used for expiry decisions.
 func (m *ArtifactLeaseMirror) Now() time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.now
 }
 
 // Acquire reserves bytes for one holder and returns its lease handle.
 func (m *ArtifactLeaseMirror) Acquire(req LeaseRequest) (Lease, error) {
-	return Lease{}, errNotImplemented
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if req.ID == "" || req.Repo == "" || req.Holder == "" || req.Bytes <= 0 {
+		m.stats.Rejected++
+		return Lease{}, ErrInvalidArgument
+	}
+	ttl := req.TTL
+	if ttl == 0 {
+		ttl = m.cfg.DefaultTTL
+	}
+	if ttl < 0 || ttl > m.cfg.MaxTTL {
+		m.stats.Rejected++
+		return Lease{}, ErrInvalidArgument
+	}
+	if _, ok := m.leases[req.ID]; ok {
+		m.stats.Rejected++
+		return Lease{}, ErrMirrorLeaseActive
+	}
+	if len(m.leases) >= m.cfg.MaxLeases {
+		m.stats.Rejected++
+		return Lease{}, ErrMirrorLeaseTableFull
+	}
+	if m.used[req.Repo]+req.Bytes > m.limitLocked(req.Repo) {
+		m.stats.Rejected++
+		return Lease{}, ErrRepoQuotaFull
+	}
+	lease := Lease{
+		ID:         req.ID,
+		Repo:       req.Repo,
+		Holder:     req.Holder,
+		Bytes:      req.Bytes,
+		Generation: m.generation,
+		Expires:    m.now.Add(ttl),
+	}
+	m.leases[lease.ID] = lease
+	m.used[lease.Repo] += lease.Bytes
+	m.active[lease.Repo]++
+	m.stats.Acquired++
+	m.stats.Active++
+	m.stats.BytesHeld += lease.Bytes
+	return lease, nil
 }
 
 // Renew extends one active lease and returns the refreshed handle.
 func (m *ArtifactLeaseMirror) Renew(handle Lease, extend time.Duration) (Lease, error) {
-	return Lease{}, errNotImplemented
+	if extend <= 0 {
+		return Lease{}, ErrInvalidArgument
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if handle.Generation != m.generation {
+		return Lease{}, ErrMirrorHandleStale
+	}
+	lease, ok := m.leases[handle.ID]
+	if !ok {
+		return Lease{}, ErrMirrorLeaseAbsent
+	}
+	if !lease.Expires.After(m.now) {
+		return Lease{}, ErrMirrorLeaseDue
+	}
+	expires := lease.Expires.Add(extend)
+	if expires.Sub(m.now) > m.cfg.MaxTTL {
+		return Lease{}, ErrInvalidArgument
+	}
+	lease.Expires = expires
+	m.leases[lease.ID] = lease
+	m.stats.Renewed++
+	return lease, nil
 }
 
 // Release drops one active lease and returns its bytes to the repository.
 func (m *ArtifactLeaseMirror) Release(handle Lease) error {
-	return errNotImplemented
+	return m.settle(handle, true)
 }
 
 // Commit consumes one active lease and returns its bytes to the repository.
 func (m *ArtifactLeaseMirror) Commit(handle Lease) error {
-	return errNotImplemented
+	return m.settle(handle, false)
+}
+
+// settle removes one active lease exactly once and refunds its bytes.
+func (m *ArtifactLeaseMirror) settle(handle Lease, release bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if handle.Generation != m.generation {
+		return ErrMirrorHandleStale
+	}
+	lease, ok := m.leases[handle.ID]
+	if !ok {
+		return ErrMirrorLeaseAbsent
+	}
+	if !lease.Expires.After(m.now) {
+		return ErrMirrorLeaseDue
+	}
+	m.refundLocked(lease)
+	if release {
+		m.stats.Released++
+	} else {
+		m.stats.Committed++
+	}
+	return nil
 }
 
 // Expire sweeps every lease whose deadline has passed and reports how many
 // reservations were reclaimed.
 func (m *ArtifactLeaseMirror) Expire() (int, error) {
-	return 0, errNotImplemented
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.expireDueLocked(), nil
 }
 
 // Quota reports the quota view of one repository.
 func (m *ArtifactLeaseMirror) Quota(repo string) QuotaInfo {
-	return QuotaInfo{}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	limit := m.limitLocked(repo)
+	used := m.used[repo]
+	return QuotaInfo{
+		Repo:         repo,
+		Limit:        limit,
+		Used:         used,
+		Available:    limit - used,
+		ActiveLeases: m.active[repo],
+	}
 }
 
 // Lookup returns the active lease with the given identifier.
 func (m *ArtifactLeaseMirror) Lookup(id string) (Lease, bool) {
-	return Lease{}, false
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	lease, ok := m.leases[id]
+	return lease, ok
 }
 
 // Stats reports the counters of the mirror.
 func (m *ArtifactLeaseMirror) Stats() LeaseStats {
-	return LeaseStats{}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stats
 }
 
 // Generation reports the current handle generation.
 func (m *ArtifactLeaseMirror) Generation() uint64 {
-	return 0
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.generation
 }
 
 // Snapshot serializes limits, usage, active leases and counters.
 func (m *ArtifactLeaseMirror) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.expireDueLocked()
+	limits := make(map[string]int64, len(m.limits))
+	for repo, limit := range m.limits {
+		limits[repo] = limit
+	}
+	for repo := range m.active {
+		if _, ok := limits[repo]; !ok {
+			limits[repo] = m.cfg.DefaultRepoQuota
+		}
+	}
+	used := make(map[string]int64, len(limits))
+	for repo := range limits {
+		used[repo] = m.used[repo]
+	}
+	leases := make([]LeaseSnapshotEntry, 0, len(m.leases))
+	for _, lease := range m.leases {
+		leases = append(leases, LeaseSnapshotEntry{
+			ID:          lease.ID,
+			Repo:        lease.Repo,
+			Holder:      lease.Holder,
+			Bytes:       lease.Bytes,
+			Generation:  lease.Generation,
+			ExpiresNano: lease.Expires.UnixNano(),
+		})
+	}
+	snapshot := MirrorSnapshot{
+		Version:    snapshotVersion,
+		Generation: m.generation,
+		NowNano:    m.now.UnixNano(),
+		Limits:     limits,
+		Used:       used,
+		Leases:     leases,
+		Stats:      m.stats,
+	}
+	return json.Marshal(snapshot)
 }
 
 // Restore replaces the whole mirror state with one snapshot atomically.
 func (m *ArtifactLeaseMirror) Restore(data []byte) error {
-	return errNotImplemented
+	var snapshot MirrorSnapshot
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		return ErrBadSnapshot
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if snapshot.Version != snapshotVersion {
+		return ErrBadSnapshot
+	}
+	limits := snapshot.Limits
+	if limits == nil {
+		limits = map[string]int64{}
+	}
+	used := snapshot.Used
+	if used == nil {
+		used = map[string]int64{}
+	}
+	for repo, limit := range limits {
+		if repo == "" || limit < 0 {
+			return ErrBadSnapshot
+		}
+	}
+	for repo, bytes := range used {
+		limit, ok := limits[repo]
+		if !ok || bytes < 0 || bytes > limit {
+			return ErrBadSnapshot
+		}
+	}
+	sums := make(map[string]int64)
+	seen := make(map[string]struct{}, len(snapshot.Leases))
+	for _, entry := range snapshot.Leases {
+		if entry.ID == "" || entry.Repo == "" || entry.Holder == "" || entry.Bytes <= 0 {
+			return ErrBadSnapshot
+		}
+		if _, dup := seen[entry.ID]; dup {
+			return ErrBadSnapshot
+		}
+		seen[entry.ID] = struct{}{}
+		if _, ok := limits[entry.Repo]; !ok {
+			return ErrBadSnapshot
+		}
+		if entry.Generation > snapshot.Generation {
+			return ErrBadSnapshot
+		}
+		if entry.ExpiresNano <= snapshot.NowNano {
+			return ErrBadSnapshot
+		}
+		sums[entry.Repo] += entry.Bytes
+	}
+	for repo, sum := range sums {
+		if used[repo] != sum {
+			return ErrBadSnapshot
+		}
+	}
+	for repo, bytes := range used {
+		if sums[repo] != bytes {
+			return ErrBadSnapshot
+		}
+	}
+	generation := m.generation
+	if snapshot.Generation > generation {
+		generation = snapshot.Generation
+	}
+	generation++
+	leases := make(map[string]Lease, len(snapshot.Leases))
+	active := make(map[string]int)
+	var held int64
+	for _, entry := range snapshot.Leases {
+		leases[entry.ID] = Lease{
+			ID:         entry.ID,
+			Repo:       entry.Repo,
+			Holder:     entry.Holder,
+			Bytes:      entry.Bytes,
+			Generation: generation,
+			Expires:    time.Unix(0, entry.ExpiresNano),
+		}
+		active[entry.Repo]++
+		held += entry.Bytes
+	}
+	newLimits := make(map[string]int64, len(limits))
+	for repo, limit := range limits {
+		newLimits[repo] = limit
+	}
+	newUsed := make(map[string]int64, len(used))
+	for repo, bytes := range used {
+		if bytes > 0 {
+			newUsed[repo] = bytes
+		}
+	}
+	stats := snapshot.Stats
+	stats.Active = len(leases)
+	stats.BytesHeld = held
+	m.now = time.Unix(0, snapshot.NowNano)
+	m.generation = generation
+	m.limits = newLimits
+	m.used = newUsed
+	m.active = active
+	m.leases = leases
+	m.stats = stats
+	return nil
+}
+
+// limitLocked reports the quota of one repository, defaulting when unset.
+func (m *ArtifactLeaseMirror) limitLocked(repo string) int64 {
+	if limit, ok := m.limits[repo]; ok {
+		return limit
+	}
+	return m.cfg.DefaultRepoQuota
+}
+
+// refundLocked deletes one lease and returns its bytes to its repository.
+func (m *ArtifactLeaseMirror) refundLocked(lease Lease) {
+	delete(m.leases, lease.ID)
+	if remaining := m.used[lease.Repo] - lease.Bytes; remaining > 0 {
+		m.used[lease.Repo] = remaining
+	} else {
+		delete(m.used, lease.Repo)
+	}
+	if remaining := m.active[lease.Repo] - 1; remaining > 0 {
+		m.active[lease.Repo] = remaining
+	} else {
+		delete(m.active, lease.Repo)
+	}
+	m.stats.Active--
+	m.stats.BytesHeld -= lease.Bytes
+}
+
+// expireDueLocked reclaims every lease whose deadline has been reached.
+func (m *ArtifactLeaseMirror) expireDueLocked() int {
+	count := 0
+	for _, lease := range m.leases {
+		if !lease.Expires.After(m.now) {
+			m.refundLocked(lease)
+			count++
+		}
+	}
+	m.stats.Expired += count
+	return count
 }
