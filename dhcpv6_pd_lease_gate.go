@@ -7,7 +7,8 @@ import "errors"
 var errNotImplemented = errors.New("not implemented")
 
 // Errors reported while validating a prefix pool, admitting an IA_PD lease
-// request, moving a lease between links and restoring a snapshot.
+// request, moving a lease between links, admitting relay agent metadata and
+// restoring a snapshot.
 var (
 	ErrBadConfig         = errors.New("dhcpv6 pd lease gate: invalid configuration")
 	ErrBadPool           = errors.New("dhcpv6 pd lease gate: invalid prefix pool")
@@ -30,11 +31,28 @@ var (
 	ErrSnapshotVersion   = errors.New("dhcpv6 pd lease gate: unsupported snapshot version")
 	ErrPrefixNotInPool   = errors.New("dhcpv6 pd lease gate: prefix is outside the configured pool")
 	ErrPrefixLimit       = errors.New("dhcpv6 pd lease gate: delegated prefix limit reached")
+	ErrRelayRequired     = errors.New("dhcpv6 pd lease gate: relay agent information required")
+	ErrBadRelay          = errors.New("dhcpv6 pd lease gate: invalid relay agent information")
+	ErrRelayMismatch     = errors.New("dhcpv6 pd lease gate: relay link does not match the client link")
+	ErrRelayReplay       = errors.New("dhcpv6 pd lease gate: relay envelope replayed")
+	ErrBadBlockSize      = errors.New("dhcpv6 pd lease gate: invalid prefix block size")
+	ErrBlockUnavailable  = errors.New("dhcpv6 pd lease gate: no contiguous free prefix block")
 )
 
 // MaxDelegatedPrefixes is the hard upper bound on the number of prefixes a
 // gate may delegate, independent of how large the configured aggregate is.
 const MaxDelegatedPrefixes = 4096
+
+// MaxRelayLinks is the largest number of trusted relay link identifiers a
+// gate configuration may carry.
+const MaxRelayLinks = 64
+
+// MaxRelayHops is the largest relay hop count accepted in relay metadata.
+const MaxRelayHops = 8
+
+// MaxLeaseBlockSize is the largest contiguous child-prefix run a single
+// lease may request. Block sizes must be powers of two.
+const MaxLeaseBlockSize = 256
 
 // SnapshotVersion is the only snapshot encoding version accepted by a gate.
 const SnapshotVersion = 1
@@ -98,6 +116,18 @@ func (d DUID) String() string {
 	return ""
 }
 
+// RelayAgent is the DHCPv6 relay chain metadata attached to an IA_PD message.
+// LinkID names the relay link the message arrived on, AgentID and CircuitID
+// identify the forwarding agent and access circuit, EnvelopeID is a single-use
+// relay message identifier and HopCount is the number of relays traversed.
+type RelayAgent struct {
+	LinkID     string
+	AgentID    string
+	CircuitID  string
+	EnvelopeID string
+	HopCount   uint8
+}
+
 // ClientBinding ties one IA_PD lease to a DUID, an IAID and a link. A lease is
 // only renewable from the exact binding it was granted to; a link move must go
 // through Rebind.
@@ -127,11 +157,14 @@ const (
 	LeaseExpired
 )
 
-// Lease is one active IA_PD delegation. T1, T2 and ExpiresAt are absolute
-// logical-clock values derived from BoundAt and Valid.
+// Lease is one active IA_PD delegation. Size is the number of consecutive
+// child prefixes delegated by the lease; ordinary leases have Size 1. T1, T2
+// and ExpiresAt are absolute logical-clock values derived from BoundAt and
+// Valid.
 type Lease struct {
 	Binding    ClientBinding
 	Prefix     Prefix
+	Size       int
 	Preferred  int64
 	Valid      int64
 	T1         int64
@@ -157,6 +190,13 @@ type Config struct {
 	DefaultPreferred int64
 	// DefaultValid is used when a request omits the valid lifetime.
 	DefaultValid int64
+	// RelayLinks lists the trusted relay link identifiers. When non-empty the
+	// gate is relay aware: relay metadata must name one of these links and
+	// agree with the client binding link.
+	RelayLinks []string
+	// RequireRelay makes relay agent metadata mandatory for every mutating
+	// request. It may only be set when RelayLinks is non-empty.
+	RequireRelay bool
 }
 
 // Stats is a point-in-time counter view of the gate.
@@ -179,9 +219,11 @@ type LeaseOwner struct {
 	Generation uint64
 }
 
-// ConflictRecord records one declined prefix and its quarantine window.
+// ConflictRecord records one declined prefix range and its quarantine window.
+// Size is the number of consecutive child prefixes quarantined together.
 type ConflictRecord struct {
 	Prefix          Prefix
+	Size            int
 	Binding         ClientBinding
 	Reason          string
 	DeclinedAt      int64
@@ -199,12 +241,16 @@ type GateSnapshot struct {
 	Sequence      uint64
 }
 
-// LeaseRequest asks for one delegated prefix. When HasHint is false the gate
-// chooses the lowest free prefix deterministically.
+// LeaseRequest asks for one delegated prefix block. When HasHint is false the
+// gate chooses the lowest free run deterministically. Size 0 or 1 requests one
+// prefix; larger sizes request a power-of-two run of consecutive prefixes.
 type LeaseRequest struct {
 	Binding   ClientBinding
 	Hint      Prefix
 	HasHint   bool
+	Size      int
+	Relay     RelayAgent
+	HasRelay  bool
 	Preferred int64
 	Valid     int64
 	Now       int64
@@ -215,6 +261,8 @@ type LeaseRequest struct {
 type RenewRequest struct {
 	Binding   ClientBinding
 	Prefix    Prefix
+	Relay     RelayAgent
+	HasRelay  bool
 	Preferred int64
 	Valid     int64
 	Now       int64
@@ -225,6 +273,8 @@ type RenewRequest struct {
 type RebindRequest struct {
 	Binding   ClientBinding
 	Prefix    Prefix
+	Relay     RelayAgent
+	HasRelay  bool
 	Preferred int64
 	Valid     int64
 	Now       int64
@@ -232,21 +282,26 @@ type RebindRequest struct {
 
 // ReleaseRequest returns an active lease voluntarily.
 type ReleaseRequest struct {
-	Binding ClientBinding
-	Prefix  Prefix
-	Now     int64
+	Binding  ClientBinding
+	Prefix   Prefix
+	Relay    RelayAgent
+	HasRelay bool
+	Now      int64
 }
 
 // DeclineRequest reports a prefix conflict and starts a quarantine window.
 type DeclineRequest struct {
-	Binding ClientBinding
-	Prefix  Prefix
-	Now     int64
-	Reason  string
+	Binding  ClientBinding
+	Prefix   Prefix
+	Relay    RelayAgent
+	HasRelay bool
+	Now      int64
+	Reason   string
 }
 
 // Dhcpv6PdLeaseGate is an IA_PD lease gate. It owns the delegated prefix pool,
-// the global prefix uniqueness index, link-bound leases and the quarantine set.
+// the global prefix uniqueness index, link-bound leases, relay link policy and
+// the quarantine set.
 type Dhcpv6PdLeaseGate struct{}
 
 // NewDhcpv6PdLeaseGate validates cfg and returns a ready gate.
@@ -284,7 +339,7 @@ func (g *Dhcpv6PdLeaseGate) Release(req ReleaseRequest) error {
 	return errNotImplemented
 }
 
-// Decline removes an active lease and quarantines its prefix.
+// Decline removes an active lease and quarantines its prefix block.
 func (g *Dhcpv6PdLeaseGate) Decline(req DeclineRequest) (ConflictRecord, error) {
 	return ConflictRecord{}, errNotImplemented
 }
@@ -306,12 +361,13 @@ func (g *Dhcpv6PdLeaseGate) RestoreSnapshot(s GateSnapshot) error {
 	return errNotImplemented
 }
 
-// LeaseByClient returns the active lease for an exact DUID/IAID pair.
+// LeaseByClient returns the active lease for an exact DUID/IAID/link triple.
 func (g *Dhcpv6PdLeaseGate) LeaseByClient(b ClientBinding) (Lease, bool) {
 	return Lease{}, false
 }
 
-// PrefixOwner returns the lease identity currently holding a prefix.
+// PrefixOwner returns the lease identity currently holding a prefix. A prefix
+// covered by a multi-prefix block reports the block owner.
 func (g *Dhcpv6PdLeaseGate) PrefixOwner(p Prefix) (LeaseOwner, bool) {
 	return LeaseOwner{}, false
 }
@@ -330,6 +386,13 @@ func (g *Dhcpv6PdLeaseGate) Stats() Stats {
 // prefixes count as occupied.
 func (g *Dhcpv6PdLeaseGate) PoolUsage() (used, total int) {
 	return 0, 0
+}
+
+// LargestFreeBlock reports the number of consecutive free child prefixes in
+// the largest free run of the pool. Leased and quarantined prefixes are not
+// free.
+func (g *Dhcpv6PdLeaseGate) LargestFreeBlock() int {
+	return 0
 }
 
 // Leases returns a deterministic copy of all active leases.
