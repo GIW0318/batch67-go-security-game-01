@@ -14,14 +14,11 @@ package task
 import (
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
-
-// errNotImplemented is returned by every skeleton method that carries an
-// error until the queue behaviour described by the method comments is
-// implemented.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported while validating queue configuration, starting and ending
 // spans, sealing and acknowledging export batches, dropping queued spans and
@@ -168,7 +165,7 @@ type BatchSnapshot struct {
 }
 
 // QueueSnapshot is a complete, self-contained copy of one queue. Spans inside
-// batches are ordered by sequence, and batches are ordered by creation. The
+// batches are ordered by sequence, and batches are ordered by BatchID. The
 // snapshot carries the generation, the handle and sequence allocators, the
 // open span table, every batch and the cumulative counters.
 type QueueSnapshot struct {
@@ -188,18 +185,21 @@ type QueueSnapshot struct {
 // linearised under one lock so concurrent callers observe complete state
 // transitions rather than a mixture of old and new batches.
 type SpanExportQueue struct {
-	mu           sync.Mutex
-	cfg          Config
-	generation   uint64
-	nextHandle   uint64
-	nextSequence uint64
-	nextBatch    uint64
-	open         map[string]*openSpan
-	batches      map[string]*spanBatch
-	order        []string
-	resident     int
-	stats        QueueStats
-	now          time.Time
+	mu            sync.Mutex
+	cfg           Config
+	generation    uint64
+	nextHandle    uint64
+	nextSequence  uint64
+	nextBatch     uint64
+	open          map[string]*openSpan
+	batches       map[string]*spanBatch
+	order         []string
+	acked         map[string]struct{}
+	activeBatchID string
+	spanIndex     map[string]spanLocation
+	resident      int
+	stats         QueueStats
+	now           time.Time
 }
 
 // openSpan is one span that has been started but not ended.
@@ -218,6 +218,13 @@ type spanBatch struct {
 	spans   []Span
 }
 
+// spanLocation points from a live span identifier to its ordered batch slot.
+// Indices are rebuilt for the suffix after an ordered deletion.
+type spanLocation struct {
+	batchID string
+	index   int
+}
+
 // NewSpanExportQueue builds an empty queue at generation one with empty tables.
 func NewSpanExportQueue(cfg Config) *SpanExportQueue {
 	return &SpanExportQueue{
@@ -228,6 +235,8 @@ func NewSpanExportQueue(cfg Config) *SpanExportQueue {
 		nextBatch:    1,
 		open:         make(map[string]*openSpan),
 		batches:      make(map[string]*spanBatch),
+		acked:        make(map[string]struct{}),
+		spanIndex:    make(map[string]spanLocation),
 		now:          time.Unix(0, 0),
 	}
 }
@@ -243,7 +252,16 @@ func (q *SpanExportQueue) Config() Config {
 // smaller than the number of spans already resident. A rejected configuration
 // leaves the queue unchanged and reports ErrInvalidQueueConfig.
 func (q *SpanExportQueue) Configure(cfg Config) error {
-	return errNotImplemented
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if !validQueueConfig(cfg) || cfg.CapacitySpans < q.resident {
+		return ErrInvalidQueueConfig
+	}
+
+	q.cfg = cfg
+	q.syncGaugesLocked()
+	return nil
 }
 
 // Start begins recording one span and returns its reference. A blank trace or
@@ -252,7 +270,39 @@ func (q *SpanExportQueue) Configure(cfg Config) error {
 // queue already holding MaxOpenSpans live recordings reports ErrOpenSpanLimit.
 // Starting a span consumes no resident capacity; only End does.
 func (q *SpanExportQueue) Start(traceID string, spanID string, at time.Time) (SpanRef, error) {
-	return SpanRef{}, errNotImplemented
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if isBlankIdentifier(traceID) || isBlankIdentifier(spanID) {
+		return SpanRef{}, ErrBlankSpanID
+	}
+	if _, exists := q.open[spanID]; exists {
+		return SpanRef{}, ErrDuplicateSpanStart
+	}
+	if _, exists := q.spanIndex[spanID]; exists {
+		return SpanRef{}, ErrDuplicateSpanStart
+	}
+	if len(q.open) >= q.cfg.MaxOpenSpans {
+		return SpanRef{}, ErrOpenSpanLimit
+	}
+
+	handle := q.nextHandle
+	q.nextHandle++
+	q.open[spanID] = &openSpan{
+		traceID:   traceID,
+		spanID:    spanID,
+		handle:    handle,
+		startedAt: at,
+	}
+	q.stats.Started++
+	q.syncGaugesLocked()
+
+	return SpanRef{
+		TraceID:    traceID,
+		SpanID:     spanID,
+		Handle:     handle,
+		Generation: q.generation,
+	}, nil
 }
 
 // End finishes one span recording and appends it to the open export batch. The
@@ -266,7 +316,69 @@ func (q *SpanExportQueue) Start(traceID string, spanID string, at time.Time) (Sp
 // capacity is consumed. A successful call consumes exactly one resident span,
 // assigns the next sequence and returns the stored span.
 func (q *SpanExportQueue) End(ref SpanRef, sizeBytes int, at time.Time) (Span, error) {
-	return Span{}, errNotImplemented
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if ref.Generation != q.generation {
+		return Span{}, ErrStaleQueueGeneration
+	}
+
+	recording, isOpen := q.open[ref.SpanID]
+	if !isOpen {
+		if _, finished := q.spanIndex[ref.SpanID]; finished {
+			return Span{}, ErrSpanAlreadyEnded
+		}
+		return Span{}, ErrSpanNotFound
+	}
+	if ref.TraceID != recording.traceID || ref.Handle != recording.handle {
+		return Span{}, ErrSpanRefMismatch
+	}
+	if sizeBytes <= 0 || sizeBytes > q.cfg.MaxSpanBytes {
+		return Span{}, ErrInvalidSpanSize
+	}
+	if q.resident >= q.cfg.CapacitySpans {
+		q.stats.Rejected++
+		return Span{}, ErrQueueAtCapacity
+	}
+
+	batch := q.writableBatchLocked()
+	if batch != nil && len(batch.spans) >= q.cfg.MaxBatchSpans {
+		q.stats.Rejected++
+		return Span{}, ErrExportBatchFull
+	}
+
+	if batch == nil {
+		batchID := batchLabel(q.nextBatch)
+		q.nextBatch++
+		batch = &spanBatch{batchID: batchID}
+		q.batches[batchID] = batch
+		q.order = append(q.order, batchID)
+		q.activeBatchID = batchID
+	}
+
+	sequence := q.nextSequence
+	q.nextSequence++
+	span := Span{
+		TraceID:    recording.traceID,
+		SpanID:     recording.spanID,
+		Bytes:      sizeBytes,
+		StartedAt:  recording.startedAt,
+		EndedAt:    at,
+		Sequence:   sequence,
+		Generation: q.generation,
+	}
+
+	q.spanIndex[span.SpanID] = spanLocation{
+		batchID: batch.batchID,
+		index:   len(batch.spans),
+	}
+	batch.spans = append(batch.spans, span)
+	delete(q.open, ref.SpanID)
+	q.resident++
+	q.stats.Ended++
+	q.syncGaugesLocked()
+
+	return cloneSpan(span), nil
 }
 
 // Export seals the current open batch and returns it. A non-positive maxSpans,
@@ -275,7 +387,27 @@ func (q *SpanExportQueue) End(ref SpanRef, sizeBytes int, at time.Time) (Span, e
 // ErrExportBatchNotFound. Sealing does not release resident capacity; the
 // spans stay resident until Flush acknowledges the returned batch.
 func (q *SpanExportQueue) Export(maxSpans int) (ExportBatch, error) {
-	return ExportBatch{}, errNotImplemented
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if maxSpans < 1 || maxSpans > q.cfg.MaxBatchSpans {
+		return ExportBatch{}, ErrInvalidBatchSize
+	}
+
+	batch := q.writableBatchLocked()
+	if batch == nil || len(batch.spans) == 0 {
+		return ExportBatch{}, ErrExportBatchNotFound
+	}
+	if maxSpans < len(batch.spans) {
+		return ExportBatch{}, ErrInvalidBatchSize
+	}
+
+	batch.sealed = true
+	q.activeBatchID = ""
+	q.stats.Exported += uint64(len(batch.spans))
+	q.syncGaugesLocked()
+
+	return q.exportBatchViewLocked(batch), nil
 }
 
 // Flush acknowledges one sealed batch and releases every span it holds. A blank
@@ -284,7 +416,43 @@ func (q *SpanExportQueue) Export(maxSpans int) (ExportBatch, error) {
 // exactly the batch span count, removes the batch and returns the remaining
 // resident span count. Flushing the only batch leaves the queue empty.
 func (q *SpanExportQueue) Flush(batchID string) (FlushResult, error) {
-	return FlushResult{}, errNotImplemented
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if isBlankIdentifier(batchID) {
+		return FlushResult{}, ErrExportBatchNotFound
+	}
+
+	batch, exists := q.batches[batchID]
+	if !exists {
+		if _, acknowledged := q.acked[batchID]; acknowledged {
+			return FlushResult{}, ErrBatchAlreadyAcked
+		}
+		return FlushResult{}, ErrExportBatchNotFound
+	}
+	if batch.acked {
+		return FlushResult{}, ErrBatchAlreadyAcked
+	}
+
+	released := len(batch.spans)
+	for _, span := range batch.spans {
+		delete(q.spanIndex, span.SpanID)
+	}
+	delete(q.batches, batchID)
+	q.acked[batchID] = struct{}{}
+	if q.activeBatchID == batchID {
+		q.activeBatchID = ""
+	}
+
+	q.resident -= released
+	q.stats.Flushed += uint64(released)
+	q.syncGaugesLocked()
+
+	return FlushResult{
+		BatchID:       batchID,
+		ReleasedSpans: released,
+		ResidentSpans: q.resident,
+	}, nil
 }
 
 // Drop removes one queued span and releases its resident capacity exactly
@@ -293,7 +461,61 @@ func (q *SpanExportQueue) Flush(batchID string) (FlushResult, error) {
 // reports ErrSpanNotFound. A successful call increments the dropped counter by
 // one and never leaves the span visible to Lookup or Export.
 func (q *SpanExportQueue) Drop(spanID string) (DropResult, error) {
-	return DropResult{}, errNotImplemented
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if isBlankIdentifier(spanID) {
+		return DropResult{}, ErrSpanNotFound
+	}
+
+	location, exists := q.spanIndex[spanID]
+	if !exists {
+		return DropResult{}, ErrSpanNotFound
+	}
+	batch := q.batches[location.batchID]
+	if batch == nil {
+		delete(q.spanIndex, spanID)
+		return DropResult{}, ErrSpanNotFound
+	}
+
+	index := location.index
+	if index < 0 || index >= len(batch.spans) || batch.spans[index].SpanID != spanID {
+		index = -1
+		for candidate, span := range batch.spans {
+			if span.SpanID == spanID {
+				index = candidate
+				break
+			}
+		}
+		if index < 0 {
+			delete(q.spanIndex, spanID)
+			return DropResult{}, ErrSpanNotFound
+		}
+	}
+
+	oldLength := len(batch.spans)
+	copy(batch.spans[index:], batch.spans[index+1:oldLength])
+	batch.spans[oldLength-1] = Span{}
+	batch.spans = batch.spans[:oldLength-1]
+	delete(q.spanIndex, spanID)
+	for shifted := index; shifted < len(batch.spans); shifted++ {
+		shiftedID := batch.spans[shifted].SpanID
+		q.spanIndex[shiftedID] = spanLocation{
+			batchID: batch.batchID,
+			index:   shifted,
+		}
+	}
+
+	q.resident--
+	q.stats.Dropped++
+	q.syncGaugesLocked()
+
+	return DropResult{
+		SpanID:        spanID,
+		ReleasedSpans: 1,
+		ResidentSpans: q.resident,
+		Dropped:       q.stats.Dropped,
+	}, nil
 }
 
 // Lookup returns the current view of one span. A span still being recorded is
@@ -301,7 +523,34 @@ func (q *SpanExportQueue) Drop(spanID string) (DropResult, error) {
 // reported in state SpanBatched with its batch identifier, and an unknown or
 // dropped span reports false.
 func (q *SpanExportQueue) Lookup(spanID string) (SpanState, bool) {
-	return SpanState{}, false
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if recording, exists := q.open[spanID]; exists {
+		return SpanState{
+			Span: Span{
+				TraceID:   recording.traceID,
+				SpanID:    recording.spanID,
+				StartedAt: recording.startedAt,
+			},
+			State: SpanOpen,
+		}, true
+	}
+
+	location, exists := q.spanIndex[spanID]
+	if !exists {
+		return SpanState{}, false
+	}
+	batch := q.batches[location.batchID]
+	if batch == nil || location.index < 0 || location.index >= len(batch.spans) {
+		return SpanState{}, false
+	}
+
+	return SpanState{
+		Span:    cloneSpan(batch.spans[location.index]),
+		State:   SpanBatched,
+		BatchID: batch.batchID,
+	}, true
 }
 
 // SetCapacity changes the resident span capacity. The new capacity must be
@@ -309,19 +558,38 @@ func (q *SpanExportQueue) Lookup(spanID string) (SpanState, bool) {
 // implied byte bound within MaxQueueBytes; otherwise ErrInvalidCapacity is
 // reported and the capacity is unchanged. Growing the capacity is immediate.
 func (q *SpanExportQueue) SetCapacity(spans int) error {
-	return errNotImplemented
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if spans <= 0 || spans < q.resident || q.cfg.MaxSpanBytes <= 0 ||
+		spans > MaxQueueBytes/q.cfg.MaxSpanBytes {
+		return ErrInvalidCapacity
+	}
+
+	q.cfg.CapacitySpans = spans
+	q.syncGaugesLocked()
+	return nil
 }
 
 // SetClock installs the logical clock used to stamp span activity. A time
 // earlier than the current clock reports ErrClockWentBackwards and leaves the
 // clock unchanged.
 func (q *SpanExportQueue) SetClock(now time.Time) error {
-	return errNotImplemented
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if now.Before(q.now) {
+		return ErrClockWentBackwards
+	}
+	q.now = now
+	return nil
 }
 
 // Stats returns the cumulative queue accounting.
 func (q *SpanExportQueue) Stats() QueueStats {
-	return QueueStats{}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.stats
 }
 
 // Snapshot captures the whole queue. The snapshot is self-contained and
@@ -329,7 +597,61 @@ func (q *SpanExportQueue) Stats() QueueStats {
 // a batch are ordered by sequence, and the snapshot carries the configuration,
 // generation, allocators, tables and counters.
 func (q *SpanExportQueue) Snapshot() (QueueSnapshot, error) {
-	return QueueSnapshot{}, errNotImplemented
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	openIDs := make([]string, 0, len(q.open))
+	for spanID := range q.open {
+		openIDs = append(openIDs, spanID)
+	}
+	sort.Strings(openIDs)
+
+	openSpans := make([]OpenSpanSnapshot, 0, len(openIDs))
+	for _, spanID := range openIDs {
+		recording := q.open[spanID]
+		openSpans = append(openSpans, OpenSpanSnapshot{
+			TraceID:   recording.traceID,
+			SpanID:    recording.spanID,
+			Handle:    recording.handle,
+			StartedAt: recording.startedAt,
+		})
+	}
+
+	batches := make([]BatchSnapshot, 0, len(q.order))
+	for _, batchID := range q.order {
+		if batch, exists := q.batches[batchID]; exists {
+			batches = append(batches, BatchSnapshot{
+				BatchID: batch.batchID,
+				Sealed:  batch.sealed,
+				Acked:   false,
+				Spans:   cloneSpans(batch.spans),
+			})
+			continue
+		}
+		if _, acknowledged := q.acked[batchID]; acknowledged {
+			batches = append(batches, BatchSnapshot{
+				BatchID: batchID,
+				Sealed:  true,
+				Acked:   true,
+			})
+		}
+	}
+	sort.Slice(batches, func(i, j int) bool {
+		return batches[i].BatchID < batches[j].BatchID
+	})
+
+	q.syncGaugesLocked()
+	return QueueSnapshot{
+		Version:      QueueSnapshotVersion,
+		Config:       q.cfg,
+		Generation:   q.generation,
+		NextHandle:   q.nextHandle,
+		NextSequence: q.nextSequence,
+		NextBatch:    q.nextBatch,
+		Open:         openSpans,
+		Batches:      batches,
+		Stats:        q.stats,
+	}, nil
 }
 
 // Restore validates a snapshot completely and then replaces the whole queue in
@@ -345,12 +667,40 @@ func (q *SpanExportQueue) Snapshot() (QueueSnapshot, error) {
 // every open span and keeps every existing batch and span identifier, so
 // references captured before the restore are rejected by End.
 func (q *SpanExportQueue) Restore(s QueueSnapshot) error {
-	return errNotImplemented
+	candidate, err := validateQueueSnapshot(s)
+	if err != nil {
+		return err
+	}
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	q.cfg = s.Config
+	q.generation = s.Generation + 1
+	q.nextHandle = s.NextHandle
+	q.nextSequence = s.NextSequence
+	q.nextBatch = s.NextBatch
+	q.open = candidate.open
+	q.batches = candidate.batches
+	q.order = candidate.order
+	q.acked = candidate.acked
+	q.activeBatchID = candidate.activeBatchID
+	q.spanIndex = candidate.spanIndex
+	q.resident = candidate.resident
+	q.stats = s.Stats
+	for _, recording := range q.open {
+		recording.handle = q.nextHandle
+		q.nextHandle++
+	}
+	q.syncGaugesLocked()
+	return nil
 }
 
 // Generation returns the current queue generation.
 func (q *SpanExportQueue) Generation() uint64 {
-	return 0
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.generation
 }
 
 // validQueueConfig reports whether one configuration is usable.
@@ -366,4 +716,205 @@ func validQueueConfig(cfg Config) bool {
 // batchLabel renders the identifier of one batch allocation.
 func batchLabel(seq uint64) string {
 	return fmt.Sprintf("batch-%d", seq)
+}
+
+func isBlankIdentifier(value string) bool {
+	return strings.TrimSpace(value) == ""
+}
+
+func cloneSpan(span Span) Span {
+	return span
+}
+
+func cloneSpans(spans []Span) []Span {
+	if len(spans) == 0 {
+		return nil
+	}
+	copied := make([]Span, len(spans))
+	copy(copied, spans)
+	return copied
+}
+
+// syncGaugesLocked copies the authoritative gauge state. The batch map and
+// resident counter are maintained by every mutation, so counting them on each
+// call avoids scanning the complete historical batch order. Cumulative
+// counters are never recomputed.
+func (q *SpanExportQueue) syncGaugesLocked() {
+	q.stats.OpenSpans = len(q.open)
+	q.stats.Batches = len(q.batches)
+	q.stats.BatchedSpans = q.resident
+	q.stats.ResidentSpans = q.resident
+	q.stats.CapacitySpans = q.cfg.CapacitySpans
+}
+
+// writableBatchLocked returns the single unsealed batch that can receive End
+// results. Sealed and acknowledged batches are never selected.
+func (q *SpanExportQueue) writableBatchLocked() *spanBatch {
+	if q.activeBatchID == "" {
+		return nil
+	}
+	batch := q.batches[q.activeBatchID]
+	if batch == nil || batch.sealed || batch.acked {
+		q.activeBatchID = ""
+		return nil
+	}
+	return batch
+}
+
+func (q *SpanExportQueue) exportBatchViewLocked(batch *spanBatch) ExportBatch {
+	spans := cloneSpans(batch.spans)
+	bytesTotal := 0
+	for _, span := range spans {
+		bytesTotal += span.Bytes
+	}
+	return ExportBatch{
+		BatchID:    batch.batchID,
+		Spans:      spans,
+		SpanCount:  len(spans),
+		Bytes:      bytesTotal,
+		Sealed:     batch.sealed,
+		Generation: q.generation,
+	}
+}
+
+type restoredQueue struct {
+	open          map[string]*openSpan
+	batches       map[string]*spanBatch
+	order         []string
+	acked         map[string]struct{}
+	activeBatchID string
+	spanIndex     map[string]spanLocation
+	resident      int
+}
+
+// validateQueueSnapshot fully validates a snapshot and builds the replacement
+// state. It does not touch the live queue, so a rejected restore is atomic.
+func validateQueueSnapshot(snapshot QueueSnapshot) (*restoredQueue, error) {
+	if snapshot.Version != QueueSnapshotVersion ||
+		!validQueueConfig(snapshot.Config) ||
+		snapshot.Generation == 0 ||
+		snapshot.NextHandle == 0 ||
+		snapshot.NextSequence == 0 ||
+		snapshot.NextBatch == 0 {
+		return nil, ErrMalformedQueueSnapshot
+	}
+
+	candidate := &restoredQueue{
+		open:      make(map[string]*openSpan),
+		batches:   make(map[string]*spanBatch),
+		acked:     make(map[string]struct{}),
+		spanIndex: make(map[string]spanLocation),
+	}
+
+	seenSpanIDs := make(map[string]struct{})
+	seenBatchIDs := make(map[string]struct{})
+	seenSequences := make(map[uint64]struct{})
+	liveBatchCount := 0
+	batchedSpanCount := 0
+	unsealedBatchCount := 0
+
+	for _, openSnapshot := range snapshot.Open {
+		if isBlankIdentifier(openSnapshot.TraceID) ||
+			isBlankIdentifier(openSnapshot.SpanID) ||
+			openSnapshot.Handle == 0 {
+			return nil, ErrMalformedQueueSnapshot
+		}
+		if _, duplicate := candidate.open[openSnapshot.SpanID]; duplicate {
+			return nil, ErrMalformedQueueSnapshot
+		}
+		if _, duplicate := seenSpanIDs[openSnapshot.SpanID]; duplicate {
+			return nil, ErrMalformedQueueSnapshot
+		}
+
+		candidate.open[openSnapshot.SpanID] = &openSpan{
+			traceID:   openSnapshot.TraceID,
+			spanID:    openSnapshot.SpanID,
+			handle:    openSnapshot.Handle,
+			startedAt: openSnapshot.StartedAt,
+		}
+		seenSpanIDs[openSnapshot.SpanID] = struct{}{}
+	}
+
+	for _, batchSnapshot := range snapshot.Batches {
+		batchID := batchSnapshot.BatchID
+		if isBlankIdentifier(batchID) {
+			return nil, ErrMalformedQueueSnapshot
+		}
+		if _, duplicate := seenBatchIDs[batchID]; duplicate {
+			return nil, ErrMalformedQueueSnapshot
+		}
+		seenBatchIDs[batchID] = struct{}{}
+		candidate.order = append(candidate.order, batchID)
+
+		if batchSnapshot.Acked {
+			if len(batchSnapshot.Spans) != 0 || batchSnapshot.Sealed == false {
+				return nil, ErrMalformedQueueSnapshot
+			}
+			candidate.acked[batchID] = struct{}{}
+			continue
+		}
+
+		liveBatchCount++
+		previousSequence := uint64(0)
+		if !batchSnapshot.Sealed {
+			unsealedBatchCount++
+			if unsealedBatchCount > 1 {
+				return nil, ErrMalformedQueueSnapshot
+			}
+			candidate.activeBatchID = batchID
+		}
+
+		batch := &spanBatch{
+			batchID: batchID,
+			sealed:  batchSnapshot.Sealed,
+			spans:   make([]Span, 0, len(batchSnapshot.Spans)),
+		}
+
+		for position, span := range batchSnapshot.Spans {
+			if isBlankIdentifier(span.SpanID) || span.Sequence == 0 {
+				return nil, ErrMalformedQueueSnapshot
+			}
+			if span.Sequence <= previousSequence {
+				return nil, ErrMalformedQueueSnapshot
+			}
+			if _, duplicate := seenSequences[span.Sequence]; duplicate {
+				return nil, ErrMalformedQueueSnapshot
+			}
+			if _, duplicate := seenSpanIDs[span.SpanID]; duplicate {
+				return nil, ErrMalformedQueueSnapshot
+			}
+
+			previousSequence = span.Sequence
+			seenSequences[span.Sequence] = struct{}{}
+			seenSpanIDs[span.SpanID] = struct{}{}
+			batch.spans = append(batch.spans, span)
+			candidate.spanIndex[span.SpanID] = spanLocation{
+				batchID: batchID,
+				index:   position,
+			}
+		}
+
+		candidate.batches[batchID] = batch
+		batchedSpanCount += len(batch.spans)
+	}
+
+	stats := snapshot.Stats
+	if stats.CapacitySpans != snapshot.Config.CapacitySpans ||
+		stats.OpenSpans != len(snapshot.Open) ||
+		stats.Batches != liveBatchCount ||
+		stats.BatchedSpans != batchedSpanCount ||
+		stats.ResidentSpans != batchedSpanCount ||
+		batchedSpanCount > snapshot.Config.CapacitySpans ||
+		stats.ResidentSpans > snapshot.Config.CapacitySpans {
+		return nil, ErrMalformedQueueSnapshot
+	}
+
+	for sequence := range seenSequences {
+		if sequence >= snapshot.NextSequence {
+			return nil, ErrMalformedQueueSnapshot
+		}
+	}
+
+	candidate.resident = batchedSpanCount
+	return candidate, nil
 }
