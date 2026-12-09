@@ -5,8 +5,6 @@ import (
 	"sync"
 )
 
-var errNotImplemented = errors.New("not implemented")
-
 // Errors reported while validating configuration, parsing a query, expanding
 // fragments and enforcing the admission limits.
 var (
@@ -236,14 +234,15 @@ type PersistedRequest struct {
 // GraphqlCostGate owns the field cost table, the per-client budgets, the
 // shared window budget, the persisted query cache and the admission counters.
 type GraphqlCostGate struct {
-	mu        sync.Mutex
-	cfg       GateConfig
-	fields    map[string]FieldSpec
-	now       int64
-	budgets   map[string]BudgetState
-	global    BudgetState
-	persisted map[string]PersistedQuery
-	stats     GateStats
+	mu          sync.Mutex
+	cfg         GateConfig
+	fields      map[string]FieldSpec
+	now         int64
+	budgets     map[string]BudgetState
+	global      BudgetState
+	persisted   map[string]PersistedQuery
+	stats       GateStats
+	globalReady bool
 }
 
 // NewGraphqlCostGate builds a gate with the supplied limits. The configuration
@@ -284,188 +283,7 @@ func DefaultGateConfig() GateConfig {
 
 // Config returns the limits currently installed.
 func (g *GraphqlCostGate) Config() GateConfig {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	return g.cfg
-}
-
-// DefineField registers or replaces one field cost specification. The path
-// must be a non-empty dotted path whose segments are non-empty, the weight must
-// be positive and the path may not start or end with a dot. A malformed spec
-// returns ErrInvalidFieldSpec and leaves the table untouched.
-func (g *GraphqlCostGate) DefineField(spec FieldSpec) error {
-	return errNotImplemented
-}
-
-// SetLimits validates and installs a new configuration. Every limit and the
-// default weight must be positive; otherwise ErrInvalidConfig is returned and
-// the previous configuration stays in place. Existing budgets are not reset.
-func (g *GraphqlCostGate) SetLimits(cfg GateConfig) error {
-	return errNotImplemented
-}
-
-// Compile parses one operation, expands named and inline fragments, resolves
-// variable defaults and computes depth, complexity, field and alias counts.
-// When a structural limit error is returned the returned Document still
-// carries the computed metrics where possible. Complexity is the sum over
-// field occurrences of the field weight multiplied by the page size of every
-// enclosing list field and of the field itself; a list field without first or
-// last has page size 1. An alias and every fragment spread create separate
-// occurrences, and a fragment spread contributes the fragment fields again at
-// the depth of the spread.
-//
-// A named fragment is expanded at the depth of its spread. A cycle is reported
-// as ErrFragmentCycle. A chain of more than MaxFragmentDepth named fragments on
-// one expansion path is reported as ErrFragmentDepth. More than
-// MaxFragmentUses syntactic spreads of one fragment name, or more than
-// MaxFragmentExpansions total spread occurrences after expansion, are reported
-// as ErrFragmentAmplified. More than MaxFragments distinct definitions are also
-// ErrFragmentAmplified. A directive repeated on the same field or operation is
-// reported as ErrDuplicateDirective. A first/last value that is not a positive
-// integer, that names both first and last, or that exceeds MaxPageSize is
-// reported as ErrPaginationLimit. A query larger than MaxQueryBytes is
-// reported as ErrQueryTooLarge before parsing. Empty or syntactically invalid
-// text and documents without exactly one operation are ErrInvalidQuery.
-//
-// Compile does not enforce MaxDepth, MaxComplexity or the alias limits; those
-// are admission policies enforced by Admit.
-func (g *GraphqlCostGate) Compile(query string, vars map[string]any) (Document, error) {
-	return Document{}, errNotImplemented
-}
-
-// Fingerprint returns a stable digest of the query text and the resolved
-// variable values. Insignificant whitespace differences must not change the
-// digest, while a different selection, alias, argument or variable value must.
-// Fingerprint does not enforce admission limits.
-func (g *GraphqlCostGate) Fingerprint(query string, vars map[string]any) (string, error) {
-	return "", errNotImplemented
-}
-
-// Admit compiles one request and enforces depth, complexity, alias, fragment,
-// pagination and token-budget limits. Policy rejections return a Decision with
-// Allowed false and a nil error. A rejected request consumes no budget.
-//
-// An empty client or empty query is ErrInvalidRequest. A request whose At is
-// older than the logical clock is ErrStaleTick. A request whose At is newer
-// advances the clock through the same refill path as Advance before admission.
-// Structural compile errors are converted into policy rejections with the
-// stages "parse", "variable", "fragment" or "pagination" and a nil error.
-// After a successful compile the checks run in the order depth, alias fanout,
-// alias total, complexity, budget. The alias Path is the field name without
-// the alias, and the location is the first occurrence that crosses the limit.
-// Budget rejection names the stage "budget" when either the client budget or
-// the shared global budget is exhausted. On success the cost is deducted from
-// both budgets.
-func (g *GraphqlCostGate) Admit(req Request) (Decision, error) {
-	return Decision{}, errNotImplemented
-}
-
-// AdmitBatch evaluates every query and reserves the aggregate cost
-// atomically. If any query or the aggregate budget fails, the whole batch is
-// rejected, RejectIndex names the failing position and no budget is consumed.
-// More than MaxBatchOperations queries returns ErrBatchTooLarge; an empty batch
-// or a non-nil Variables slice whose length differs from the number of queries
-// returns ErrInvalidRequest. A nil Variables slice applies to every query. A
-// stale At is ErrStaleTick. The first batch attempt for a client, including a
-// rejection, initializes its window and the shared window. Aggregate cost is
-// checked against both the client and shared budgets, and the position that
-// would cross either limit becomes the RejectIndex with stage "budget". On
-// success the aggregate cost is deducted once from both budgets and TotalCost
-// is the sum of the query costs. Fingerprint is a stable digest over the query
-// fingerprints and variables.
-func (g *GraphqlCostGate) AdmitBatch(req BatchRequest) (BatchDecision, error) {
-	return BatchDecision{}, errNotImplemented
-}
-
-// Explain returns one CostItem per field occurrence in source order after
-// fragment expansion. Paths are dotted and contain no operation name. For a
-// field reached through a fragment spread the position is the field definition
-// site.
-func (g *GraphqlCostGate) Explain(query string, vars map[string]any) ([]CostItem, error) {
-	return nil, errNotImplemented
-}
-
-// Budget returns the token budget of one client in the current window. A
-// client that has not made an admission attempt in the current run reports a
-// zero state.
-func (g *GraphqlCostGate) Budget(client string) BudgetState {
-	return BudgetState{}
-}
-
-// GlobalBudget returns the shared token budget of the current window. Client
-// is empty in the returned state. Before the first admission attempt of a run
-// it reports a zero state.
-func (g *GraphqlCostGate) GlobalBudget() BudgetState {
-	return BudgetState{}
-}
-
-// Advance moves the logical clock forward and refills every client and the
-// shared budget whose window has elapsed. The new window start is At rounded
-// down to a multiple of WindowTicks. Moving backwards is reported as
-// ErrStaleTick and leaves the clock and budgets untouched.
-func (g *GraphqlCostGate) Advance(now int64) error {
-	return errNotImplemented
-}
-
-// Now returns the logical clock of the gate.
-func (g *GraphqlCostGate) Now() int64 {
-	return 0
-}
-
-// Stats returns the accumulated admission counters.
-func (g *GraphqlCostGate) Stats() GateStats {
-	return GateStats{}
-}
-
-// Reset clears budgets, the shared budget, the logical clock and the counters
-// while keeping the configuration, the field cost table and the persisted
-// query cache.
-func (g *GraphqlCostGate) Reset() error {
-	return errNotImplemented
-}
-
-// RegisterPersisted binds query to id. A new id starts at generation 1. The
-// same id with a body that normalises to the same query is idempotent and
-// returns the existing entry. The same id with a different body is
-// ErrPersistedConflict and leaves the cache untouched. An empty id is
-// ErrInvalidRequest and an empty body is ErrInvalidQuery.
-func (g *GraphqlCostGate) RegisterPersisted(id, query string) (PersistedQuery, error) {
-	return PersistedQuery{}, errNotImplemented
-}
-
-// InvalidatePersisted increments the generation of an existing persisted query
-// so that requests carrying the previous generation are rejected. The body is
-// kept. An unknown id is ErrUnknownPersisted.
-func (g *GraphqlCostGate) InvalidatePersisted(id string) (PersistedQuery, error) {
-	return PersistedQuery{}, errNotImplemented
-}
-
-// Persisted returns the current binding of a persisted query id.
-func (g *GraphqlCostGate) Persisted(id string) (PersistedQuery, bool) {
-	return PersistedQuery{}, false
-}
-
-// AdmitPersisted admits the stored body of a persisted query. An unknown id is
-// ErrUnknownPersisted. A non-empty Query that does not normalise to the stored
-// body is a "cache" rejection (cache pollution). A Generation that differs
-// from the stored generation is also a "cache" rejection (stale generation).
-// Otherwise the stored body is admitted exactly as Admit would admit it, with
-// the same limits and budgets, and the decision fingerprint is the stored
-// body's fingerprint. Cache rejections consume no budget but still initialize
-// the client and shared windows.
-func (g *GraphqlCostGate) AdmitPersisted(req PersistedRequest) (Decision, error) {
-	return Decision{}, errNotImplemented
-}
-
-// Snapshot serialises the configuration, the field table, the logical clock,
-// the per-client budgets, the shared budget, the persisted query cache and the
-// counters. It increments the Snapshots counter.
-func (g *GraphqlCostGate) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
-}
-
-// Restore replaces the whole gate state from a snapshot. The payload is
-// validated completely into temporary structures before anything is swapped
-// in. A malformed payload returns ErrBadSnapshot and leaves every part of the
-// existing state untouched. A successful restore also increments Restores.
-func (g *GraphqlCostGate) Restore(data []byte) error {
-	return errNotImplemented
 }
