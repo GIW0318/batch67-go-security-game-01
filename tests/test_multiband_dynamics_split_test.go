@@ -202,7 +202,7 @@ func TestLinkedDetectionAttenuatesBothChannels(t *testing.T) {
 	if outR[63] >= 0.1 {
 		t.Fatalf("right output = %v, want the quieter channel attenuated with the linked gain", outR[63])
 	}
-	if !(outL[63] < outR[63]) {
+	if !(outL[63] > outR[63]) {
 		t.Fatalf("outputs left/right = %v/%v, want the louder input still louder", outL[63], outR[63])
 	}
 }
