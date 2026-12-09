@@ -1,25 +1,13 @@
 // Package task implements an application-level RPC stream credit and
 // in-flight message gate.
-//
-// A gate owns a table of connections and a table of streams. Every stream has
-// its own credit window measured in messages, an in-flight sequence, a set of
-// acknowledged sequences and a set of sequences discarded by a stream reset.
-// Every message also consumes one unit of the connection-level credit window,
-// so the two budgets always apply together.
-//
-// Stream references carry a gate epoch, a stream generation and an opaque
-// handle. A reset or a normal close advances the stream generation and a
-// successful snapshot restore advances both the gate epoch and the generation
-// of every active stream, so references captured before those boundaries are
-// rejected instead of silently continuing.
 package task
 
-import "errors"
-
-// errNotImplemented is returned by every skeleton method that carries an
-// error until the credit and in-flight message behaviour described by the
-// method comments is implemented.
-var errNotImplemented = errors.New("not implemented")
+import (
+	"errors"
+	"sort"
+	"strings"
+	"sync"
+)
 
 // Errors reported while validating gate configuration, registering
 // connections, opening and fencing streams, admitting messages into the
@@ -54,10 +42,6 @@ var (
 	ErrBadSnapshot         = errors.New("rpc stream credit gate: snapshot rejected")
 )
 
-// Absolute bounds enforced by every gate. The stream table can never hold more
-// than MaxStreamTableSize distinct (connection, stream) records, and a gate can
-// never register more than MaxConnectionCount live connections. Snapshot
-// payloads carry SnapshotVersion as their only supported encoding version.
 const (
 	MaxStreamTableSize = 4096
 	MaxConnectionCount = 256
@@ -67,20 +51,6 @@ const (
 // Config carries the two credit windows, the two in-flight budgets, the
 // per-connection stream limit, the stream table bound and the connection
 // bound. Every field is mandatory and must be positive.
-//
-// InitialStreamCredit and InitialConnCredit are the opening windows for a new
-// stream and a new connection. MaxStreamCredit and MaxConnCredit are the hard
-// ceilings a grant may never cross. MaxInFlightPerStream and
-// MaxInFlightPerConn bound the number of unacknowledged messages at the stream
-// and connection level; the connection budget may be tighter than a single
-// stream budget. MaxStreamsPerConn bounds concurrently open streams on one
-// connection, MaxStreamTable bounds distinct stream records across the whole
-// gate and MaxConnections bounds live connections.
-//
-// A configuration is accepted only when every field is positive, both initial
-// windows do not exceed their ceilings, MaxStreamTable does not exceed
-// MaxStreamTableSize, MaxStreamsPerConn does not exceed MaxStreamTable and
-// MaxConnections does not exceed MaxConnectionCount.
 type Config struct {
 	InitialStreamCredit  int
 	MaxStreamCredit      int
@@ -94,16 +64,10 @@ type Config struct {
 }
 
 // StreamHandle is the opaque capability a caller presents when it mutates or
-// submits on a stream. Handles are never reused across resets, closes,
-// disconnects or snapshot restores.
+// submits on a stream.
 type StreamHandle uint64
 
-// StreamRef identifies one stream lifecycle. OpenStream returns a reference
-// and every mutating stream operation takes one. Epoch is the gate epoch the
-// reference was minted in, Generation is the stream lifecycle counter and
-// Handle is the opaque capability for that exact lifecycle. A reference whose
-// epoch, generation or handle no longer matches the live record is rejected.
-// A new gate starts at epoch one and every new stream starts at generation one.
+// StreamRef identifies one stream lifecycle.
 type StreamRef struct {
 	Conn       string
 	StreamID   uint32
@@ -112,20 +76,14 @@ type StreamRef struct {
 	Epoch      uint64
 }
 
-// MessageTicket is the receipt for one admitted message. Stream message
-// sequences are unique for the whole stream record, including across resets,
-// reopens and snapshot restores, so the tuple of connection, stream identifier
-// and sequence identifies a message for its whole life.
+// MessageTicket is the receipt for one admitted message.
 type MessageTicket struct {
 	Conn     string
 	StreamID uint32
 	Seq      uint64
 }
 
-// StreamState is a copy of one stream record. Credit is the remaining stream
-// credit window, InFlight is the number of unacknowledged messages, NextSeq is
-// the next sequence the stream will issue, Acked and Discarded are the sizes
-// of the acknowledged and reset-discarded sequence sets.
+// StreamState is a copy of one stream record.
 type StreamState struct {
 	Conn        string
 	StreamID    uint32
@@ -144,10 +102,7 @@ type StreamState struct {
 	ResetCode   uint32
 }
 
-// ConnState is a copy of one connection record. Credit is the remaining
-// connection credit window, InFlight is the sum of unacknowledged messages
-// over the connection's streams and Streams is the number of currently open
-// streams on the connection.
+// ConnState is a copy of one connection record.
 type ConnState struct {
 	Conn        string
 	Active      bool
@@ -159,8 +114,7 @@ type ConnState struct {
 	MaxStreams  int
 }
 
-// TicketBatch is the result of an all-or-nothing batch admission. Tickets are
-// ordered by sequence and carry consecutive sequence numbers.
+// TicketBatch is the result of an all-or-nothing batch admission.
 type TicketBatch struct {
 	Tickets        []MessageTicket
 	StreamCredit   int
@@ -169,8 +123,7 @@ type TicketBatch struct {
 	ConnInFlight   int
 }
 
-// AckResult reports the windows and in-flight counters after one message was
-// acknowledged exactly once.
+// AckResult reports the windows and in-flight counters after one acknowledgement.
 type AckResult struct {
 	Conn           string
 	StreamID       uint32
@@ -181,9 +134,7 @@ type AckResult struct {
 	ConnInFlight   int
 }
 
-// GateStats is the cumulative accounting of one gate. TableStreams counts
-// distinct stream records including reset and closed tombstones, while
-// ActiveStreams counts only streams that are currently open.
+// GateStats is the cumulative accounting of one gate.
 type GateStats struct {
 	ActiveConnections int
 	TableStreams      int
@@ -200,16 +151,13 @@ type GateStats struct {
 	RejectedOpens     uint64
 }
 
-// ConnSnapshot is the portable form of one connection record. In-flight
-// counters are not stored because they are derived from the stream records.
+// ConnSnapshot is the portable form of one connection record.
 type ConnSnapshot struct {
 	Conn   string
 	Credit int
 }
 
-// StreamSnapshot is the portable form of one stream record. InFlight, Acked
-// and Discarded are sequence sets and must be disjoint, strictly increasing
-// and smaller than NextSeq.
+// StreamSnapshot is the portable form of one stream record.
 type StreamSnapshot struct {
 	Conn       string
 	StreamID   uint32
@@ -225,10 +173,7 @@ type StreamSnapshot struct {
 	Discarded  []uint64
 }
 
-// GateSnapshot is a complete, self-contained copy of a gate. Connections and
-// streams are ordered deterministically so that an unchanged gate always
-// produces the same snapshot. The snapshot carries the gate epoch and the
-// handle allocator so a restored gate can mint fresh handles.
+// GateSnapshot is a complete, self-contained copy of a gate.
 type GateSnapshot struct {
 	Version     uint64
 	Config      Config
@@ -239,176 +184,910 @@ type GateSnapshot struct {
 	Stats       GateStats
 }
 
-// RpcStreamCreditGate owns the connection table, the stream table, the two
-// credit windows, the in-flight message records and the cumulative counters.
-// Every mutation is linearised under one lock so concurrent callers observe
-// complete state transitions rather than a mixture of old and new generations.
+type streamKey struct {
+	conn     string
+	streamID uint32
+}
+
+type connectionRecord struct {
+	id       string
+	credit   int
+	inFlight int
+	streams  map[uint32]*streamRecord
+}
+
+type streamRecord struct {
+	connID        string
+	id            uint32
+	handle        StreamHandle
+	generation    uint32
+	epoch         uint64
+	credit        int
+	nextSeq       uint64
+	inFlight      map[uint64]struct{}
+	acked         map[uint64]struct{}
+	discarded     map[uint64]struct{}
+	inFlightCount int
+	reset         bool
+	closed        bool
+	resetCode     uint32
+}
+
+// RpcStreamCreditGate owns the connection and stream tables and all ledgers.
+// One mutex serializes every transition so concurrent callers observe complete
+// all-or-nothing state changes.
 type RpcStreamCreditGate struct {
-	cfg Config
+	mu          sync.Mutex
+	cfg         Config
+	epoch       uint64
+	nextHandle  StreamHandle
+	connections map[string]*connectionRecord
+	stats       GateStats
 }
 
 // NewRpcStreamCreditGate builds an empty gate. Configuration is validated on
-// the first mutating call; an invalid configuration reports ErrBadConfig and
-// leaves the gate unchanged.
+// the first mutating call.
 func NewRpcStreamCreditGate(cfg Config) *RpcStreamCreditGate {
-	return &RpcStreamCreditGate{cfg: cfg}
+	return &RpcStreamCreditGate{
+		cfg:         cfg,
+		epoch:       1,
+		nextHandle:  1,
+		connections: make(map[string]*connectionRecord),
+	}
 }
 
 // Config returns the effective gate configuration.
 func (g *RpcStreamCreditGate) Config() Config {
-	return Config{}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.cfg
+}
+
+func validateConfig(cfg Config) error {
+	if cfg.InitialStreamCredit <= 0 ||
+		cfg.MaxStreamCredit <= 0 ||
+		cfg.InitialConnCredit <= 0 ||
+		cfg.MaxConnCredit <= 0 ||
+		cfg.MaxInFlightPerStream <= 0 ||
+		cfg.MaxInFlightPerConn <= 0 ||
+		cfg.MaxStreamsPerConn <= 0 ||
+		cfg.MaxStreamTable <= 0 ||
+		cfg.MaxConnections <= 0 {
+		return ErrBadConfig
+	}
+	if cfg.InitialStreamCredit > cfg.MaxStreamCredit ||
+		cfg.InitialConnCredit > cfg.MaxConnCredit {
+		return ErrBadConfig
+	}
+	if cfg.MaxStreamTable > MaxStreamTableSize ||
+		cfg.MaxStreamsPerConn > cfg.MaxStreamTable ||
+		cfg.MaxConnections > MaxConnectionCount {
+		return ErrBadConfig
+	}
+	return nil
+}
+
+func isBlankConnection(connID string) bool {
+	return strings.TrimSpace(connID) == ""
+}
+
+func (c *connectionRecord) activeStreamCount() int {
+	count := 0
+	for _, stream := range c.streams {
+		if !stream.reset && !stream.closed {
+			count++
+		}
+	}
+	return count
+}
+
+func (g *RpcStreamCreditGate) tableStreamCountLocked() int {
+	count := 0
+	for _, connection := range g.connections {
+		count += len(connection.streams)
+	}
+	return count
+}
+
+func (g *RpcStreamCreditGate) statsSnapshotLocked() GateStats {
+	stats := g.stats
+	activeConnections := len(g.connections)
+	tableStreams := 0
+	activeStreams := 0
+	inFlight := 0
+	for _, connection := range g.connections {
+		tableStreams += len(connection.streams)
+		activeStreams += connection.activeStreamCount()
+		for _, stream := range connection.streams {
+			inFlight += stream.inFlightCount
+		}
+	}
+	stats.ActiveConnections = activeConnections
+	stats.TableStreams = tableStreams
+	stats.ActiveStreams = activeStreams
+	stats.InFlight = inFlight
+	return stats
+}
+
+func streamStateOf(stream *streamRecord, cfg Config) StreamState {
+	return StreamState{
+		Conn:        stream.connID,
+		StreamID:    stream.id,
+		Handle:      stream.handle,
+		Generation:  stream.generation,
+		Epoch:       stream.epoch,
+		Credit:      stream.credit,
+		MaxCredit:   cfg.MaxStreamCredit,
+		InFlight:    stream.inFlightCount,
+		MaxInFlight: cfg.MaxInFlightPerStream,
+		NextSeq:     stream.nextSeq,
+		Acked:       len(stream.acked),
+		Discarded:   len(stream.discarded),
+		Reset:       stream.reset,
+		Closed:      stream.closed,
+		ResetCode:   stream.resetCode,
+	}
+}
+
+func connStateOf(connection *connectionRecord, cfg Config) ConnState {
+	return ConnState{
+		Conn:        connection.id,
+		Active:      true,
+		Credit:      connection.credit,
+		MaxCredit:   cfg.MaxConnCredit,
+		InFlight:    connection.inFlight,
+		MaxInFlight: cfg.MaxInFlightPerConn,
+		Streams:     connection.activeStreamCount(),
+		MaxStreams:  cfg.MaxStreamsPerConn,
+	}
+}
+
+func referenceOf(stream *streamRecord) StreamRef {
+	return StreamRef{
+		Conn:       stream.connID,
+		StreamID:   stream.id,
+		Handle:     stream.handle,
+		Generation: stream.generation,
+		Epoch:      stream.epoch,
+	}
+}
+
+func (g *RpcStreamCreditGate) allocateHandleLocked() StreamHandle {
+	handle := g.nextHandle
+	g.nextHandle++
+	return handle
+}
+
+// resolveReference identifies the record and applies the epoch boundary before
+// terminal-state precedence. While a reset or close tombstone is still the
+// live record, a reference carrying the previous lifecycle is reported with
+// the terminal failure; after reopening, generation and handle fencing take
+// precedence.
+func (g *RpcStreamCreditGate) resolveReferenceLocked(ref StreamRef) (*connectionRecord, *streamRecord, error) {
+	if isBlankConnection(ref.Conn) {
+		return nil, nil, ErrBlankConn
+	}
+	connection := g.connections[ref.Conn]
+	if connection == nil {
+		return nil, nil, ErrConnNotFound
+	}
+	stream := connection.streams[ref.StreamID]
+	if stream == nil {
+		return nil, nil, ErrUnknownStream
+	}
+	if ref.Epoch != g.epoch {
+		return connection, stream, ErrStaleEpoch
+	}
+	if stream.reset {
+		return connection, stream, ErrStreamReset
+	}
+	if stream.closed {
+		return connection, stream, ErrStreamClosed
+	}
+	if ref.Generation != stream.generation {
+		return connection, stream, ErrGenerationMismatch
+	}
+	if ref.Handle != stream.handle {
+		return connection, stream, ErrBadHandle
+	}
+	return connection, stream, nil
+}
+
+func admissionErrorLocked(cfg Config, stream *streamRecord, connection *connectionRecord, count int) error {
+	if stream.credit < count {
+		return ErrCreditExhausted
+	}
+	if connection.credit < count {
+		return ErrConnCreditExhausted
+	}
+	if stream.inFlightCount > cfg.MaxInFlightPerStream ||
+		count > cfg.MaxInFlightPerStream-stream.inFlightCount {
+		return ErrInFlightLimit
+	}
+	if connection.inFlight > cfg.MaxInFlightPerConn ||
+		count > cfg.MaxInFlightPerConn-connection.inFlight {
+		return ErrConnInFlightLimit
+	}
+	return nil
+}
+
+func commitAdmissionLocked(stream *streamRecord, connection *connectionRecord, count int) []MessageTicket {
+	tickets := make([]MessageTicket, 0, count)
+	firstSeq := stream.nextSeq
+	for offset := 0; offset < count; offset++ {
+		seq := firstSeq + uint64(offset)
+		stream.inFlight[seq] = struct{}{}
+		tickets = append(tickets, MessageTicket{
+			Conn:     stream.connID,
+			StreamID: stream.id,
+			Seq:      seq,
+		})
+	}
+	stream.nextSeq = firstSeq + uint64(count)
+	stream.credit -= count
+	connection.credit -= count
+	stream.inFlightCount += count
+	connection.inFlight += count
+	return tickets
+}
+
+func sortedSequenceSet(values map[uint64]struct{}) []uint64 {
+	if len(values) == 0 {
+		return nil
+	}
+	result := make([]uint64, 0, len(values))
+	for seq := range values {
+		result = append(result, seq)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i] < result[j] })
+	return result
 }
 
 // Connect registers one connection with the initial connection credit window.
-// A blank identifier reports ErrBlankConn, a duplicate reports ErrConnExists
-// and a gate already holding MaxConnections live connections reports
-// ErrConnLimit. The returned state is active with zero streams and zero
-// in-flight messages.
 func (g *RpcStreamCreditGate) Connect(connID string) (ConnState, error) {
-	return ConnState{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := validateConfig(g.cfg); err != nil {
+		return ConnState{}, err
+	}
+	if isBlankConnection(connID) {
+		return ConnState{}, ErrBlankConn
+	}
+	if _, exists := g.connections[connID]; exists {
+		return ConnState{}, ErrConnExists
+	}
+	if len(g.connections) >= g.cfg.MaxConnections {
+		return ConnState{}, ErrConnLimit
+	}
+	connection := &connectionRecord{
+		id:      connID,
+		credit:  g.cfg.InitialConnCredit,
+		streams: make(map[uint32]*streamRecord),
+	}
+	g.connections[connID] = connection
+	return connStateOf(connection, g.cfg), nil
 }
 
-// Disconnect removes one connection and every stream record it owns. A blank
-// identifier reports ErrBlankConn and an unknown connection reports
-// ErrConnNotFound. While any message on the connection is still in flight the
-// call reports ErrInFlightPending and nothing is removed; after a successful
-// disconnect the connection identifier may be registered again with a fresh
-// initial window and no history.
+// Disconnect removes one connection and every stream record it owns.
 func (g *RpcStreamCreditGate) Disconnect(connID string) (ConnState, error) {
-	return ConnState{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := validateConfig(g.cfg); err != nil {
+		return ConnState{}, err
+	}
+	if isBlankConnection(connID) {
+		return ConnState{}, ErrBlankConn
+	}
+	connection := g.connections[connID]
+	if connection == nil {
+		return ConnState{}, ErrConnNotFound
+	}
+	pending := 0
+	for _, stream := range connection.streams {
+		pending += stream.inFlightCount
+	}
+	if pending != 0 || connection.inFlight != pending {
+		return connStateOf(connection, g.cfg), ErrInFlightPending
+	}
+	delete(g.connections, connID)
+	return ConnState{Conn: connID, Active: false}, nil
 }
 
-// OpenStream opens or reopens one stream on a registered connection. The
-// connection must exist (ErrConnNotFound), the identifier must be positive
-// (ErrBadStreamID) and a stream that is currently open reports ErrStreamExists.
-// Reopening a reset or closed record is allowed and keeps its generation and
-// its next sequence while restoring the initial credit window. The number of
-// concurrently open streams on the connection is bounded by MaxStreamsPerConn
-// (ErrStreamLimit) and the number of distinct stream records across the gate is
-// bounded by MaxStreamTable (ErrStreamTableFull); a closed tombstone keeps its
-// table slot, while reopening the same stream consumes no additional slot.
+// OpenStream opens or reopens one stream on a registered connection.
 func (g *RpcStreamCreditGate) OpenStream(connID string, streamID uint32) (StreamRef, error) {
-	return StreamRef{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := validateConfig(g.cfg); err != nil {
+		return StreamRef{}, err
+	}
+	if isBlankConnection(connID) {
+		g.stats.RejectedOpens++
+		return StreamRef{}, ErrBlankConn
+	}
+	if streamID == 0 {
+		g.stats.RejectedOpens++
+		return StreamRef{}, ErrBadStreamID
+	}
+	connection := g.connections[connID]
+	if connection == nil {
+		g.stats.RejectedOpens++
+		return StreamRef{}, ErrConnNotFound
+	}
+	if existing := connection.streams[streamID]; existing != nil {
+		if !existing.reset && !existing.closed {
+			g.stats.RejectedOpens++
+			return StreamRef{}, ErrStreamExists
+		}
+		if connection.activeStreamCount() >= g.cfg.MaxStreamsPerConn {
+			g.stats.RejectedOpens++
+			return StreamRef{}, ErrStreamLimit
+		}
+		existing.credit = g.cfg.InitialStreamCredit
+		existing.reset = false
+		existing.closed = false
+		existing.resetCode = 0
+		existing.epoch = g.epoch
+		existing.handle = g.allocateHandleLocked()
+		g.stats.StreamsOpened++
+		return referenceOf(existing), nil
+	}
+	if connection.activeStreamCount() >= g.cfg.MaxStreamsPerConn {
+		g.stats.RejectedOpens++
+		return StreamRef{}, ErrStreamLimit
+	}
+	if g.tableStreamCountLocked() >= g.cfg.MaxStreamTable {
+		g.stats.RejectedOpens++
+		return StreamRef{}, ErrStreamTableFull
+	}
+	stream := &streamRecord{
+		connID:     connID,
+		id:         streamID,
+		handle:     g.allocateHandleLocked(),
+		generation: 1,
+		epoch:      g.epoch,
+		credit:     g.cfg.InitialStreamCredit,
+		nextSeq:    1,
+		inFlight:   make(map[uint64]struct{}),
+		acked:      make(map[uint64]struct{}),
+		discarded:  make(map[uint64]struct{}),
+	}
+	connection.streams[streamID] = stream
+	g.stats.StreamsOpened++
+	return referenceOf(stream), nil
 }
 
-// Send admits exactly one message into the in-flight table of the stream.
-// The reference must match the live epoch, generation and handle, and the
-// stream must not be reset or closed. The call succeeds only when the stream
-// credit window has at least one unit, the connection window has at least one
-// unit, and both the stream and connection in-flight budgets have room. Every
-// rejection is all-or-nothing: neither window is debited and no sequence is
-// consumed. A successful call debits both windows, records the next stream
-// sequence as in flight and returns its ticket.
+// Send admits exactly one message atomically against all four budgets.
 func (g *RpcStreamCreditGate) Send(ref StreamRef) (MessageTicket, error) {
-	return MessageTicket{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := validateConfig(g.cfg); err != nil {
+		return MessageTicket{}, err
+	}
+	connection, stream, err := g.resolveReferenceLocked(ref)
+	if err != nil {
+		g.stats.RejectedSends++
+		return MessageTicket{}, err
+	}
+	if err := admissionErrorLocked(g.cfg, stream, connection, 1); err != nil {
+		g.stats.RejectedSends++
+		return MessageTicket{}, err
+	}
+	tickets := commitAdmissionLocked(stream, connection, 1)
+	g.stats.MessagesSent++
+	return tickets[0], nil
 }
 
 // SendBatch admits count consecutive messages in one all-or-nothing step.
-// A non-positive count reports ErrBadCredit. The call requires count units of
-// stream credit, count units of connection credit and count free slots in both
-// in-flight budgets; if any of the four checks fails the matching error is
-// reported and neither window nor sequence nor in-flight counter changes.
 func (g *RpcStreamCreditGate) SendBatch(ref StreamRef, count int) (TicketBatch, error) {
-	return TicketBatch{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := validateConfig(g.cfg); err != nil {
+		return TicketBatch{}, err
+	}
+	if count <= 0 {
+		g.stats.RejectedSends++
+		return TicketBatch{}, ErrBadCredit
+	}
+	connection, stream, err := g.resolveReferenceLocked(ref)
+	if err != nil {
+		g.stats.RejectedSends++
+		return TicketBatch{}, err
+	}
+	if err := admissionErrorLocked(g.cfg, stream, connection, count); err != nil {
+		g.stats.RejectedSends++
+		return TicketBatch{}, err
+	}
+	tickets := commitAdmissionLocked(stream, connection, count)
+	g.stats.MessagesSent += uint64(count)
+	return TicketBatch{
+		Tickets:        tickets,
+		StreamCredit:   stream.credit,
+		ConnCredit:     connection.credit,
+		StreamInFlight: stream.inFlightCount,
+		ConnInFlight:   connection.inFlight,
+	}, nil
 }
 
-// Ack returns the credit for one admitted message exactly once. A blank
-// connection reports ErrBlankConn, an unknown connection ErrConnNotFound and
-// an unknown stream ErrUnknownStream. On a stream that is currently reset the
-// call reports ErrStreamReset and on a stream that is currently closed it
-// reports ErrStreamClosed; in both cases no credit is returned. A sequence that
-// was already acknowledged reports ErrDuplicateAck, a sequence discarded by a
-// reset reports ErrMessageStale and a sequence that was never admitted reports
-// ErrUnknownMessage. A successful acknowledgement removes the sequence from the
-// in-flight set, adds it to the acknowledged set and returns one unit to both
-// the stream and the connection credit windows. Acknowledgements may arrive
-// out of order.
+// Ack returns credit for one admitted message exactly once.
 func (g *RpcStreamCreditGate) Ack(ticket MessageTicket) (AckResult, error) {
-	return AckResult{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := validateConfig(g.cfg); err != nil {
+		return AckResult{}, err
+	}
+	if isBlankConnection(ticket.Conn) {
+		return AckResult{}, ErrBlankConn
+	}
+	connection := g.connections[ticket.Conn]
+	if connection == nil {
+		return AckResult{}, ErrConnNotFound
+	}
+	stream := connection.streams[ticket.StreamID]
+	if stream == nil {
+		return AckResult{}, ErrUnknownStream
+	}
+	if stream.reset {
+		return AckResult{}, ErrStreamReset
+	}
+	if stream.closed {
+		return AckResult{}, ErrStreamClosed
+	}
+	seq := ticket.Seq
+	if seq == 0 {
+		return AckResult{}, ErrUnknownMessage
+	}
+	if _, acknowledged := stream.acked[seq]; acknowledged {
+		g.stats.DuplicateAcks++
+		return AckResult{}, ErrDuplicateAck
+	}
+	if _, discarded := stream.discarded[seq]; discarded {
+		g.stats.StaleAcks++
+		return AckResult{}, ErrMessageStale
+	}
+	if _, inFlight := stream.inFlight[seq]; !inFlight {
+		return AckResult{}, ErrUnknownMessage
+	}
+	delete(stream.inFlight, seq)
+	stream.acked[seq] = struct{}{}
+	stream.inFlightCount--
+	connection.inFlight--
+	stream.credit++
+	connection.credit++
+	g.stats.MessagesAcked++
+	return AckResult{
+		Conn:           stream.connID,
+		StreamID:       stream.id,
+		Seq:            seq,
+		StreamCredit:   stream.credit,
+		ConnCredit:     connection.credit,
+		StreamInFlight: stream.inFlightCount,
+		ConnInFlight:   connection.inFlight,
+	}, nil
 }
 
-// GrantStreamCredit adds credits to a stream's window. The reference must fence
-// exactly like Send. A non-positive amount reports ErrBadCredit and a result
-// above MaxStreamCredit reports ErrCreditOverflow; on any rejection the window
-// is unchanged. Streaming grants are independent of in-flight usage, so a
-// stream may be topped up while messages are still outstanding.
+// GrantStreamCredit adds credits to a fenced stream window.
 func (g *RpcStreamCreditGate) GrantStreamCredit(ref StreamRef, credits int) (StreamState, error) {
-	return StreamState{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := validateConfig(g.cfg); err != nil {
+		return StreamState{}, err
+	}
+	_, stream, err := g.resolveReferenceLocked(ref)
+	if err != nil {
+		return StreamState{}, err
+	}
+	if credits <= 0 {
+		return StreamState{}, ErrBadCredit
+	}
+	if stream.credit > g.cfg.MaxStreamCredit-credits {
+		return StreamState{}, ErrCreditOverflow
+	}
+	stream.credit += credits
+	return streamStateOf(stream, g.cfg), nil
 }
 
-// GrantConnCredit adds credits to a connection's window. A blank identifier
-// reports ErrBlankConn, an unknown connection ErrConnNotFound, a non-positive
-// amount ErrBadCredit and a result above MaxConnCredit ErrCreditOverflow; on
-// any rejection the window is unchanged.
+// GrantConnCredit adds credits to a connection window.
 func (g *RpcStreamCreditGate) GrantConnCredit(connID string, credits int) (ConnState, error) {
-	return ConnState{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := validateConfig(g.cfg); err != nil {
+		return ConnState{}, err
+	}
+	if isBlankConnection(connID) {
+		return ConnState{}, ErrBlankConn
+	}
+	connection := g.connections[connID]
+	if connection == nil {
+		return ConnState{}, ErrConnNotFound
+	}
+	if credits <= 0 {
+		return ConnState{}, ErrBadCredit
+	}
+	if connection.credit > g.cfg.MaxConnCredit-credits {
+		return ConnState{}, ErrCreditOverflow
+	}
+	connection.credit += credits
+	return connStateOf(connection, g.cfg), nil
 }
 
-// ResetStream terminates one stream lifecycle with a reset code. The reference
-// must fence exactly like Send and a stream that is already reset or closed
-// reports ErrStreamReset or ErrStreamClosed. On success every in-flight
-// sequence is moved into the discarded set, so neither budget receives credit
-// for those messages and their late acknowledgements are refused, the stream
-// generation advances, the handle is invalidated and the stream credit window is
-// left as it was. The terminal record keeps its table slot and its next
-// sequence so a later reopen cannot alias an old ticket.
+// ResetStream discards all in-flight sequences without returning their credit.
 func (g *RpcStreamCreditGate) ResetStream(ref StreamRef, code uint32) (StreamState, error) {
-	return StreamState{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := validateConfig(g.cfg); err != nil {
+		return StreamState{}, err
+	}
+	connection, stream, err := g.resolveReferenceLocked(ref)
+	if err != nil {
+		return StreamState{}, err
+	}
+	for seq := range stream.inFlight {
+		stream.discarded[seq] = struct{}{}
+		delete(stream.inFlight, seq)
+	}
+	connection.inFlight -= stream.inFlightCount
+	stream.inFlightCount = 0
+	stream.reset = true
+	stream.closed = true
+	stream.resetCode = code
+	stream.generation++
+	stream.handle = g.allocateHandleLocked()
+	g.stats.StreamsReset++
+	return streamStateOf(stream, g.cfg), nil
 }
 
-// CloseStream terminates one stream lifecycle without an error code. The
-// reference must fence exactly like Send and the stream must have no message
-// in flight, otherwise ErrInFlightPending is reported and nothing changes. On
-// success the stream generation advances, the handle is invalidated and the
-// terminal record keeps its table slot, acknowledged set, discarded set and
-// next sequence for a later reopen.
+// CloseStream terminates a stream after all messages have been acknowledged.
 func (g *RpcStreamCreditGate) CloseStream(ref StreamRef) (StreamState, error) {
-	return StreamState{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := validateConfig(g.cfg); err != nil {
+		return StreamState{}, err
+	}
+	_, stream, err := g.resolveReferenceLocked(ref)
+	if err != nil {
+		return StreamState{}, err
+	}
+	if stream.inFlightCount != 0 {
+		return streamStateOf(stream, g.cfg), ErrInFlightPending
+	}
+	stream.closed = true
+	stream.reset = false
+	stream.generation++
+	stream.handle = g.allocateHandleLocked()
+	g.stats.StreamsClosed++
+	return streamStateOf(stream, g.cfg), nil
 }
 
-// StreamStateOf returns a copy of one stream record. Unknown connections or
-// streams report false. Reset and closed tombstones remain queryable.
+// StreamStateOf returns a copy of one stream record.
 func (g *RpcStreamCreditGate) StreamStateOf(connID string, streamID uint32) (StreamState, bool) {
-	return StreamState{}, false
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	connection := g.connections[connID]
+	if connection == nil {
+		return StreamState{}, false
+	}
+	stream := connection.streams[streamID]
+	if stream == nil {
+		return StreamState{}, false
+	}
+	return streamStateOf(stream, g.cfg), true
 }
 
-// ConnStateOf returns a copy of one connection record. Unknown connections
-// report false.
+// ConnStateOf returns a copy of one connection record.
 func (g *RpcStreamCreditGate) ConnStateOf(connID string) (ConnState, bool) {
-	return ConnState{}, false
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	connection := g.connections[connID]
+	if connection == nil {
+		return ConnState{}, false
+	}
+	return connStateOf(connection, g.cfg), true
 }
 
-// Stats returns the cumulative gate accounting.
+// Stats returns a consistent copy of cumulative and current accounting.
 func (g *RpcStreamCreditGate) Stats() GateStats {
-	return GateStats{}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.statsSnapshotLocked()
 }
 
-// Snapshot captures the whole gate. The snapshot is self-contained: it carries
-// the version, the effective configuration, the gate epoch, the handle
-// allocator, every connection and stream record including the in-flight,
-// acknowledged and discarded sequence sets, and the cumulative statistics.
+func sortedConnectionIDs(connections map[string]*connectionRecord) []string {
+	ids := make([]string, 0, len(connections))
+	for id := range connections {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// Snapshot captures the whole gate in deterministic order.
 func (g *RpcStreamCreditGate) Snapshot() (GateSnapshot, error) {
-	return GateSnapshot{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := validateConfig(g.cfg); err != nil {
+		return GateSnapshot{}, err
+	}
+	connections := make([]ConnSnapshot, 0, len(g.connections))
+	for _, connID := range sortedConnectionIDs(g.connections) {
+		connection := g.connections[connID]
+		connections = append(connections, ConnSnapshot{Conn: connID, Credit: connection.credit})
+	}
+	keys := make([]streamKey, 0)
+	for connID, connection := range g.connections {
+		for streamID := range connection.streams {
+			keys = append(keys, streamKey{conn: connID, streamID: streamID})
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].conn != keys[j].conn {
+			return keys[i].conn < keys[j].conn
+		}
+		return keys[i].streamID < keys[j].streamID
+	})
+	streams := make([]StreamSnapshot, 0, len(keys))
+	for _, key := range keys {
+		stream := g.connections[key.conn].streams[key.streamID]
+		streams = append(streams, StreamSnapshot{
+			Conn:       stream.connID,
+			StreamID:   stream.id,
+			Handle:     stream.handle,
+			Generation: stream.generation,
+			Credit:     stream.credit,
+			NextSeq:    stream.nextSeq,
+			Reset:      stream.reset,
+			Closed:     stream.closed,
+			ResetCode:  stream.resetCode,
+			InFlight:   sortedSequenceSet(stream.inFlight),
+			Acked:      sortedSequenceSet(stream.acked),
+			Discarded:  sortedSequenceSet(stream.discarded),
+		})
+	}
+	return GateSnapshot{
+		Version:     SnapshotVersion,
+		Config:      g.cfg,
+		Epoch:       g.epoch,
+		NextHandle:  g.nextHandle,
+		Connections: connections,
+		Streams:     streams,
+		Stats:       g.statsSnapshotLocked(),
+	}, nil
 }
 
-// Restore validates a snapshot completely and then replaces the whole gate in
-// one atomic step. A zero or unsupported version, an invalid configuration, a
-// configuration whose stream table bound is smaller than the snapshot's stream
-// count, a zero gate epoch, a zero handle allocator, a zero stream handle,
-// duplicate connection or stream records, a stream whose connection is
-// missing, a credit outside its configured bounds, an in-flight count that
-// does not match the stored sequence set, overlapping in-flight, acknowledged
-// or discarded sequences, sequences that are not strictly increasing or not
-// smaller than NextSeq, and statistics that contradict the retained tables all
-// report ErrBadSnapshot. On any failure the current configuration, epoch,
-// connection table, stream table and counters are untouched.
-//
-// A successful restore advances the gate epoch, mints a fresh handle for every
-// stream record and advances the generation of every currently active stream,
-// so references captured before the restore are rejected as stale. In-flight
-// sequences survive and remain acknowledgeable by their tickets, because a
-// ticket is identified by connection, stream and sequence rather than by a
-// stream handle.
-func (g *RpcStreamCreditGate) Restore(s GateSnapshot) error {
-	return errNotImplemented
+func parseSnapshotSequenceSet(values []uint64, nextSeq uint64) (map[uint64]struct{}, error) {
+	set := make(map[uint64]struct{}, len(values))
+	previous := uint64(0)
+	for index, seq := range values {
+		if seq == 0 || seq >= nextSeq {
+			return nil, ErrBadSnapshot
+		}
+		if index > 0 && seq <= previous {
+			return nil, ErrBadSnapshot
+		}
+		previous = seq
+		set[seq] = struct{}{}
+	}
+	return set, nil
+}
+
+func sequenceSetsOverlap(first, second map[uint64]struct{}) bool {
+	if len(first) > len(second) {
+		first, second = second, first
+	}
+	for seq := range first {
+		if _, exists := second[seq]; exists {
+			return true
+		}
+	}
+	return false
+}
+
+// buildRestoredGate validates a snapshot completely and constructs replacement
+// records without touching the live gate.
+func buildRestoredGate(snapshot GateSnapshot) (map[string]*connectionRecord, GateStats, uint64, StreamHandle, error) {
+	if snapshot.Version != SnapshotVersion {
+		return nil, GateStats{}, 0, 0, ErrBadSnapshot
+	}
+	cfg := snapshot.Config
+	if validateConfig(cfg) != nil {
+		return nil, GateStats{}, 0, 0, ErrBadSnapshot
+	}
+	if snapshot.Epoch == 0 || snapshot.Epoch == ^uint64(0) {
+		return nil, GateStats{}, 0, 0, ErrBadSnapshot
+	}
+	newEpoch := snapshot.Epoch + 1
+	if snapshot.NextHandle == 0 {
+		return nil, GateStats{}, 0, 0, ErrBadSnapshot
+	}
+	if uint64(snapshot.NextHandle)+uint64(len(snapshot.Streams)) > uint64(^StreamHandle(0)) {
+		return nil, GateStats{}, 0, 0, ErrBadSnapshot
+	}
+	if len(snapshot.Connections) > cfg.MaxConnections || len(snapshot.Streams) > cfg.MaxStreamTable {
+		return nil, GateStats{}, 0, 0, ErrBadSnapshot
+	}
+
+	connections := make(map[string]*connectionRecord, len(snapshot.Connections))
+	for _, connSnapshot := range snapshot.Connections {
+		if isBlankConnection(connSnapshot.Conn) ||
+			connSnapshot.Credit < 0 ||
+			connSnapshot.Credit > cfg.MaxConnCredit {
+			return nil, GateStats{}, 0, 0, ErrBadSnapshot
+		}
+		if _, exists := connections[connSnapshot.Conn]; exists {
+			return nil, GateStats{}, 0, 0, ErrBadSnapshot
+		}
+		connections[connSnapshot.Conn] = &connectionRecord{
+			id:      connSnapshot.Conn,
+			credit:  connSnapshot.Credit,
+			streams: make(map[uint32]*streamRecord),
+		}
+	}
+
+	seenStreams := make(map[streamKey]struct{}, len(snapshot.Streams))
+	seenHandles := make(map[StreamHandle]struct{}, len(snapshot.Streams))
+	activeByConnection := make(map[string]int)
+	inFlightByConnection := make(map[string]int)
+	activeStreams := 0
+	totalInFlight := 0
+	var maxOldHandle StreamHandle
+	nextHandle := snapshot.NextHandle
+	retainedMessages := uint64(0)
+	retainedAcknowledged := uint64(0)
+
+	for _, streamSnapshot := range snapshot.Streams {
+		if isBlankConnection(streamSnapshot.Conn) ||
+			streamSnapshot.StreamID == 0 ||
+			streamSnapshot.Generation == 0 ||
+			streamSnapshot.Handle == 0 ||
+			streamSnapshot.NextSeq == 0 ||
+			streamSnapshot.Credit < 0 ||
+			streamSnapshot.Credit > cfg.MaxStreamCredit ||
+			(streamSnapshot.Reset && !streamSnapshot.Closed) {
+			return nil, GateStats{}, 0, 0, ErrBadSnapshot
+		}
+		key := streamKey{conn: streamSnapshot.Conn, streamID: streamSnapshot.StreamID}
+		if _, exists := seenStreams[key]; exists {
+			return nil, GateStats{}, 0, 0, ErrBadSnapshot
+		}
+		seenStreams[key] = struct{}{}
+		connection := connections[streamSnapshot.Conn]
+		if connection == nil {
+			return nil, GateStats{}, 0, 0, ErrBadSnapshot
+		}
+		if _, exists := seenHandles[streamSnapshot.Handle]; exists {
+			return nil, GateStats{}, 0, 0, ErrBadSnapshot
+		}
+		seenHandles[streamSnapshot.Handle] = struct{}{}
+		if streamSnapshot.Handle > maxOldHandle {
+			maxOldHandle = streamSnapshot.Handle
+		}
+
+		inFlightSet, err := parseSnapshotSequenceSet(streamSnapshot.InFlight, streamSnapshot.NextSeq)
+		if err != nil {
+			return nil, GateStats{}, 0, 0, ErrBadSnapshot
+		}
+		ackedSet, err := parseSnapshotSequenceSet(streamSnapshot.Acked, streamSnapshot.NextSeq)
+		if err != nil {
+			return nil, GateStats{}, 0, 0, ErrBadSnapshot
+		}
+		discardedSet, err := parseSnapshotSequenceSet(streamSnapshot.Discarded, streamSnapshot.NextSeq)
+		if err != nil {
+			return nil, GateStats{}, 0, 0, ErrBadSnapshot
+		}
+		if sequenceSetsOverlap(inFlightSet, ackedSet) ||
+			sequenceSetsOverlap(inFlightSet, discardedSet) ||
+			sequenceSetsOverlap(ackedSet, discardedSet) {
+			return nil, GateStats{}, 0, 0, ErrBadSnapshot
+		}
+		accountedSequences := uint64(len(inFlightSet) + len(ackedSet) + len(discardedSet))
+		if accountedSequences != streamSnapshot.NextSeq-1 {
+			return nil, GateStats{}, 0, 0, ErrBadSnapshot
+		}
+		if len(inFlightSet) > cfg.MaxInFlightPerStream {
+			return nil, GateStats{}, 0, 0, ErrBadSnapshot
+		}
+
+		active := !streamSnapshot.Reset && !streamSnapshot.Closed
+		generation := streamSnapshot.Generation
+		if active {
+			if generation == ^uint32(0) {
+				return nil, GateStats{}, 0, 0, ErrBadSnapshot
+			}
+			generation++
+			activeStreams++
+			activeByConnection[streamSnapshot.Conn]++
+		}
+		inFlightCount := len(inFlightSet)
+		totalInFlight += inFlightCount
+		inFlightByConnection[streamSnapshot.Conn] += inFlightCount
+		if inFlightByConnection[streamSnapshot.Conn] > cfg.MaxInFlightPerConn {
+			return nil, GateStats{}, 0, 0, ErrBadSnapshot
+		}
+		if activeByConnection[streamSnapshot.Conn] > cfg.MaxStreamsPerConn {
+			return nil, GateStats{}, 0, 0, ErrBadSnapshot
+		}
+
+		retainedMessages += streamSnapshot.NextSeq - 1
+		retainedAcknowledged += uint64(len(ackedSet))
+		freshHandle := nextHandle
+		nextHandle++
+		connection.streams[streamSnapshot.StreamID] = &streamRecord{
+			connID:        streamSnapshot.Conn,
+			id:            streamSnapshot.StreamID,
+			handle:        freshHandle,
+			generation:    generation,
+			epoch:         newEpoch,
+			credit:        streamSnapshot.Credit,
+			nextSeq:       streamSnapshot.NextSeq,
+			inFlight:      inFlightSet,
+			acked:         ackedSet,
+			discarded:     discardedSet,
+			inFlightCount: inFlightCount,
+			reset:         streamSnapshot.Reset,
+			closed:        streamSnapshot.Closed,
+			resetCode:     streamSnapshot.ResetCode,
+		}
+	}
+
+	if snapshot.NextHandle <= maxOldHandle {
+		return nil, GateStats{}, 0, 0, ErrBadSnapshot
+	}
+	for _, count := range activeByConnection {
+		if count > cfg.MaxStreamsPerConn {
+			return nil, GateStats{}, 0, 0, ErrBadSnapshot
+		}
+	}
+	for connectionID, count := range inFlightByConnection {
+		if count > cfg.MaxInFlightPerConn {
+			return nil, GateStats{}, 0, 0, ErrBadSnapshot
+		}
+		connections[connectionID].inFlight = count
+	}
+	for _, connection := range connections {
+		if connection.inFlight == 0 {
+			connection.inFlight = inFlightByConnection[connection.id]
+		}
+	}
+
+	stats := snapshot.Stats
+	if stats.ActiveConnections != len(connections) ||
+		stats.TableStreams != len(snapshot.Streams) ||
+		stats.ActiveStreams != activeStreams ||
+		stats.InFlight != totalInFlight ||
+		stats.MessagesSent < retainedMessages ||
+		stats.MessagesAcked < retainedAcknowledged ||
+		stats.StreamsOpened < uint64(len(snapshot.Streams)) {
+		return nil, GateStats{}, 0, 0, ErrBadSnapshot
+	}
+	return connections, stats, newEpoch, nextHandle, nil
+}
+
+// Restore validates the complete snapshot and atomically replaces the gate.
+func (g *RpcStreamCreditGate) Restore(snapshot GateSnapshot) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := validateConfig(g.cfg); err != nil {
+		return err
+	}
+	connections, stats, _, _, err := buildRestoredGate(snapshot)
+	if err != nil {
+		return err
+	}
+	nextEpoch := g.epoch
+	if snapshot.Epoch > nextEpoch {
+		nextEpoch = snapshot.Epoch
+	}
+	if nextEpoch == ^uint64(0) {
+		return ErrBadSnapshot
+	}
+	g.epoch = nextEpoch + 1
+	for _, connection := range connections {
+		for _, stream := range connection.streams {
+			stream.epoch = g.epoch
+			stream.handle = g.allocateHandleLocked()
+		}
+	}
+	g.cfg = snapshot.Config
+	g.connections = connections
+	g.stats = stats
+	return nil
 }
