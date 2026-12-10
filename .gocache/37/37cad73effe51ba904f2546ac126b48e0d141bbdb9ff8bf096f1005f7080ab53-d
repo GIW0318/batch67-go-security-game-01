@@ -1,0 +1,3 @@
+./concurrency_test.go
+./perf_test.go
+./smoke_test.go

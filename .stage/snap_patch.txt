@@ -1,0 +1,104 @@
+*** Begin Patch
+*** Update File: quest_progress_compaction.go
+@@
+ func (q *QuestCheckpointCompactor) Snapshot() ([]byte, error) {
+ 	q.mu.Lock()
+ 	defer q.mu.Unlock()
+ 	body := encodeSnapshotLocked(q)
+-	out := make([]byte, 0, 9+len(body))
+-	out = append(out, snapshotMagic0, snapshotMagic1, snapshotMagic2, snapshotMagic3, snapshotVersion)
++	out := make([]byte, 9+len(body))
++	out[0] = snapshotMagic0
++	out[1] = snapshotMagic1
++	out[2] = snapshotMagic2
++	out[3] = snapshotMagic3
++	out[4] = snapshotVersion
+ 	var crcBytes [4]byte
+ 	binary.LittleEndian.PutUint32(crcBytes[:], crc32.ChecksumIEEE(body))
+-	out = append(out, crcBytes[:]...)
+-	out = append(out, body...)
++	copy(out[5:9], crcBytes[:])
++	copy(out[9:], body)
+ 	return out, nil
+ }
+@@
+ func encodeSnapshotLocked(q *QuestCheckpointCompactor) []byte {
+-	estimate := 64 + len(q.defs)*48 + len(q.entries)*96 + q.pending*48 + len(q.checkpoints)*32
++	estimate := 1024 + q.pending*48 + len(q.entries)*128 + len(q.defs)*64 + len(q.checkpoints)*32
+ 	w := snapshotWriter{b: make([]byte, 0, estimate)}
+@@
+-	defIDs := make([]string, 0, len(q.defs))
+-	for id := range q.defs {
+-		defIDs = append(defIDs, id)
+-	}
+-	sort.Strings(defIDs)
+-	w.uvarint(uint64(len(defIDs)))
+-	for _, id := range defIDs {
+-		def := q.defs[id]
++	w.uvarint(uint64(len(q.defs)))
++	for id, def := range q.defs {
+ 		w.stringValue(def.QuestID)
+ 		w.uvarint(uint64(def.Target))
+ 		w.uvarint(uint64(def.Reward))
+ 	}
+ 
+-	playerIDs := make([]string, 0, len(q.entries))
+-	for id := range q.entries {
+-		playerIDs = append(playerIDs, id)
+-	}
+-	sort.Strings(playerIDs)
+-	w.uvarint(uint64(len(playerIDs)))
+-	for _, playerID := range playerIDs {
++	w.uvarint(uint64(len(q.entries)))
++	for playerID, playerEntries := range q.entries {
+ 		w.stringValue(playerID)
+-		playerEntries := q.entries[playerID]
+-		questIDs := make([]string, 0, len(playerEntries))
+-		for questID := range playerEntries {
+-			questIDs = append(questIDs, questID)
+-		}
+-		sort.Strings(questIDs)
+-		w.uvarint(uint64(len(questIDs)))
+-		for _, questID := range questIDs {
+-			progress := playerEntries[questID].progress
++		w.uvarint(uint64(len(playerEntries)))
++		for questID, entry := range playerEntries {
++			progress := entry.progress
+ 			w.stringValue(progress.PlayerID)
+ 			w.stringValue(progress.QuestID)
+ 			w.uvarint(uint64(progress.Progress))
+@@
+ 			w.uint64Value(progress.Revision)
+ 			w.uint64Value(progress.Cycle)
+ 		}
+ 	}
+ 
+-	recordCount := 0
+-	for node := q.globalHead; node != nil; node = node.next {
+-		recordCount++
+-	}
+-	w.uvarint(uint64(recordCount))
++	w.uvarint(uint64(q.pending))
+ 	for node := q.globalHead; node != nil; node = node.next {
+ 		record := node.rec
+ 		w.uint64Value(record.seq)
+@@
+ 		w.uint64Value(record.Cycle)
+ 	}
+ 
+-	checkpointIDs := make([]string, 0, len(q.checkpoints))
+-	for id := range q.checkpoints {
+-		checkpointIDs = append(checkpointIDs, id)
+-	}
+-	sort.Strings(checkpointIDs)
+-	w.uvarint(uint64(len(checkpointIDs)))
+-	for _, playerID := range checkpointIDs {
++	w.uvarint(uint64(len(q.checkpoints)))
++	for playerID, count := range q.checkpoints {
+ 		w.stringValue(playerID)
+-		w.uvarint(uint64(q.checkpoints[playerID]))
++		w.uvarint(uint64(count))
+ 	}
+ 	return w.b
+ }
+*** End Patch
