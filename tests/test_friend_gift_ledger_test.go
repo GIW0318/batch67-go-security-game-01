@@ -566,8 +566,8 @@ func TestPruneRemovesTerminalGifts(t *testing.T) {
 	if second.Removed != 2 || second.Remaining != 1 {
 		t.Fatalf("second Prune = %+v, want two removed and one remaining", second)
 	}
-	if _, ok := l.Gift("gift-5"); ok {
-		t.Fatal("Gift(gift-5) survived the second prune")
+	if _, ok := l.Gift("gift-4"); ok {
+		t.Fatal("Gift(gift-4) survived the second prune")
 	}
 	third, err := l.Prune()
 	if err != nil {
