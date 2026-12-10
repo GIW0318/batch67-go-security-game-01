@@ -109,7 +109,7 @@ type Stats struct {
 // registration updates both sides in the same critical section.
 type SBOMComponentCache struct {
 	cfg            Config
-	mu             sync.Mutex
+	mu             sync.RWMutex
 	generation     uint64
 	revision       uint64
 	components     map[string]*componentEntry
@@ -152,11 +152,14 @@ func NewSBOMComponentCache(cfg Config) *SBOMComponentCache {
 		generation:   1,
 		components:   make(map[string]*componentEntry),
 		versionIndex: make(map[string][]string),
+		stats:        Stats{Generation: 1},
 	}
 }
 
 // Config returns the bounds the cache was built with.
 func (c *SBOMComponentCache) Config() Config {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.cfg
 }
 
@@ -164,7 +167,13 @@ func (c *SBOMComponentCache) Config() Config {
 // rejected without changing the cache or its existing records. A new bound
 // below the current usage never evicts a record.
 func (c *SBOMComponentCache) Configure(cfg Config) error {
-	return errNotImplemented
+	if !validConfig(cfg) {
+		return ErrInvalidArgument
+	}
+	c.mu.Lock()
+	c.cfg = cfg
+	c.mu.Unlock()
+	return nil
 }
 
 // RegisterComponent installs one active component at the current generation
@@ -173,7 +182,49 @@ func (c *SBOMComponentCache) Configure(cfg Config) error {
 // name-and-version pair, a full version budget and a full component table are
 // rejected; a rejected registration changes nothing.
 func (c *SBOMComponentCache) RegisterComponent(spec ComponentSpec) (ComponentRecord, error) {
-	return ComponentRecord{}, errNotImplemented
+	if spec.ComponentID == "" || spec.Name == "" || spec.Version == "" || spec.License == "" {
+		return ComponentRecord{}, ErrInvalidArgument
+	}
+	if _, ok := parseVersion(spec.Version); !ok {
+		return ComponentRecord{}, ErrInvalidArgument
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if _, exists := c.components[spec.ComponentID]; exists {
+		return ComponentRecord{}, ErrComponentExists
+	}
+
+	ids := c.versionIndex[spec.Name]
+	if versionIndexContains(ids, spec.Version, c.components, "") {
+		return ComponentRecord{}, ErrVersionExists
+	}
+	if len(ids) >= c.cfg.MaxVersionsPerName {
+		return ComponentRecord{}, ErrVersionCapacity
+	}
+	if c.stats.Components >= c.cfg.MaxComponents {
+		return ComponentRecord{}, ErrComponentCapacity
+	}
+
+	c.revision++
+	entry := &componentEntry{
+		ComponentID: spec.ComponentID,
+		Name:        spec.Name,
+		Version:     spec.Version,
+		License:     spec.License,
+		State:       ComponentActive,
+		Revision:    c.revision,
+		Generation:  c.generation,
+	}
+	c.components[entry.ComponentID] = entry
+	c.versionIndex[entry.Name] = insertVersionID(ids, entry.ComponentID, c.components)
+
+	c.stats.Registrations++
+	c.stats.Components++
+	c.stats.Names = len(c.versionIndex)
+	c.stats.Revision = c.revision
+	return componentRecord(entry), nil
 }
 
 // UpdateComponent replaces the version and licence of one live component and
@@ -182,7 +233,41 @@ func (c *SBOMComponentCache) RegisterComponent(spec ComponentSpec) (ComponentRec
 // uses, an invalid version, an empty field, and unknown or removed components
 // are rejected.
 func (c *SBOMComponentCache) UpdateComponent(componentID, version, license string) (ComponentRecord, error) {
-	return ComponentRecord{}, errNotImplemented
+	if componentID == "" || version == "" || license == "" {
+		return ComponentRecord{}, ErrInvalidArgument
+	}
+	if _, ok := parseVersion(version); !ok {
+		return ComponentRecord{}, ErrInvalidArgument
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	entry := c.components[componentID]
+	if entry == nil || entry.Removed {
+		return ComponentRecord{}, ErrComponentNotFound
+	}
+	if entry.Version == version && entry.License == license {
+		return componentRecord(entry), nil
+	}
+
+	ids := c.versionIndex[entry.Name]
+	if versionIndexContains(ids, version, c.components, entry.ComponentID) {
+		return ComponentRecord{}, ErrVersionExists
+	}
+
+	ids = removeVersionID(ids, entry.ComponentID)
+	entry.Version = version
+	entry.License = license
+	c.revision++
+	entry.Revision = c.revision
+	entry.Generation = c.generation
+	ids = insertVersionID(ids, entry.ComponentID, c.components)
+	c.versionIndex[entry.Name] = ids
+
+	c.stats.Updates++
+	c.stats.Revision = c.revision
+	return componentRecord(entry), nil
 }
 
 // DeregisterComponent marks one live component as removed, releases its slot
@@ -190,113 +275,388 @@ func (c *SBOMComponentCache) UpdateComponent(componentID, version, license strin
 // authoritative until the retention window is exhausted. Unknown and already
 // removed components are rejected.
 func (c *SBOMComponentCache) DeregisterComponent(componentID string) error {
-	return errNotImplemented
+	if componentID == "" {
+		return ErrInvalidArgument
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	entry := c.components[componentID]
+	if entry == nil || entry.Removed {
+		return ErrComponentNotFound
+	}
+
+	ids := removeVersionID(c.versionIndex[entry.Name], entry.ComponentID)
+	if len(ids) == 0 {
+		delete(c.versionIndex, entry.Name)
+	} else {
+		c.versionIndex[entry.Name] = ids
+	}
+
+	c.revision++
+	entry.Removed = true
+	entry.State = ComponentRemoved
+	entry.RemovedAt = c.generation
+	entry.Revision = c.revision
+	entry.Generation = c.generation
+
+	c.stats.Components--
+	c.stats.Removals++
+	c.stats.Names = len(c.versionIndex)
+	c.stats.Revision = c.revision
+	return nil
 }
 
 // Component reports one live component without exposing the private record.
 func (c *SBOMComponentCache) Component(componentID string) (ComponentRecord, bool) {
-	return ComponentRecord{}, false
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	entry := c.components[componentID]
+	if entry == nil || entry.Removed {
+		return ComponentRecord{}, false
+	}
+	return componentRecord(entry), true
 }
 
 // Components reports every live component ordered by identifier.
 func (c *SBOMComponentCache) Components() []ComponentRecord {
-	return nil
+	c.mu.RLock()
+	records := make([]ComponentRecord, 0, c.stats.Components)
+	for _, entry := range c.components {
+		if !entry.Removed {
+			records = append(records, componentRecord(entry))
+		}
+	}
+	c.mu.RUnlock()
+
+	sort.Slice(records, func(left, right int) bool {
+		return records[left].ComponentID < records[right].ComponentID
+	})
+	return records
 }
 
 // ComponentCount reports how many live components the cache holds.
 func (c *SBOMComponentCache) ComponentCount() int {
-	return 0
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.stats.Components
 }
 
 // NameCount reports how many distinct component names have at least one live
 // component.
 func (c *SBOMComponentCache) NameCount() int {
-	return 0
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.versionIndex)
 }
 
 // LookupVersion reports the live component registered under one exact name and
 // version through the version index.
 func (c *SBOMComponentCache) LookupVersion(name, version string) (ComponentRecord, bool) {
-	return ComponentRecord{}, false
+	if _, ok := parseVersion(version); !ok {
+		return ComponentRecord{}, false
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	ids := c.versionIndex[name]
+	position := sort.Search(len(ids), func(index int) bool {
+		return compareVersions(c.components[ids[index]].Version, version) >= 0
+	})
+	if position >= len(ids) {
+		return ComponentRecord{}, false
+	}
+	entry := c.components[ids[position]]
+	if entry == nil || entry.Removed || compareVersions(entry.Version, version) != 0 {
+		return ComponentRecord{}, false
+	}
+	return componentRecord(entry), true
 }
 
 // Versions reports every live version of one name in ascending version order.
 func (c *SBOMComponentCache) Versions(name string) []VersionRecord {
-	return nil
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	ids := c.versionIndex[name]
+	records := make([]VersionRecord, 0, len(ids))
+	for _, componentID := range ids {
+		entry := c.components[componentID]
+		if entry != nil && !entry.Removed {
+			records = append(records, versionRecord(entry))
+		}
+	}
+	return records
 }
 
 // LatestVersion reports the greatest live version of one name.
 func (c *SBOMComponentCache) LatestVersion(name string) (ComponentRecord, bool) {
-	return ComponentRecord{}, false
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	ids := c.versionIndex[name]
+	if len(ids) == 0 {
+		return ComponentRecord{}, false
+	}
+	entry := c.components[ids[len(ids)-1]]
+	if entry == nil || entry.Removed {
+		return ComponentRecord{}, false
+	}
+	return componentRecord(entry), true
 }
 
 // VersionCount reports how many live versions one name carries.
 func (c *SBOMComponentCache) VersionCount(name string) int {
-	return 0
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.versionIndex[name])
 }
 
 // MarkVulnerable records one advisory on one live component and advances the
 // revision. Empty identifiers, an advisory already recorded, an exhausted
 // per-component budget and unknown or removed components are rejected.
 func (c *SBOMComponentCache) MarkVulnerable(componentID, advisoryID string) (ComponentRecord, error) {
-	return ComponentRecord{}, errNotImplemented
+	if componentID == "" || advisoryID == "" {
+		return ComponentRecord{}, ErrInvalidArgument
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	entry := c.components[componentID]
+	if entry == nil || entry.Removed {
+		return ComponentRecord{}, ErrComponentNotFound
+	}
+	for _, existing := range entry.Advisories {
+		if existing == advisoryID {
+			return ComponentRecord{}, ErrAdvisoryExists
+		}
+	}
+	if len(entry.Advisories) >= c.cfg.MaxVulnerabilitiesPerComponent {
+		return ComponentRecord{}, ErrVulnerabilityCapacity
+	}
+
+	entry.Advisories = append(entry.Advisories, advisoryID)
+	c.revision++
+	entry.Revision = c.revision
+	entry.Generation = c.generation
+	c.stats.Marked++
+	c.stats.Revision = c.revision
+	return componentRecord(entry), nil
 }
 
 // ResolveVulnerability removes one advisory from one live component and
 // advances the revision. An advisory that is not recorded and unknown or
 // removed components are rejected.
 func (c *SBOMComponentCache) ResolveVulnerability(componentID, advisoryID string) (ComponentRecord, error) {
-	return ComponentRecord{}, errNotImplemented
+	if componentID == "" || advisoryID == "" {
+		return ComponentRecord{}, ErrInvalidArgument
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	entry := c.components[componentID]
+	if entry == nil || entry.Removed {
+		return ComponentRecord{}, ErrComponentNotFound
+	}
+
+	position := -1
+	for index, existing := range entry.Advisories {
+		if existing == advisoryID {
+			position = index
+			break
+		}
+	}
+	if position < 0 {
+		return ComponentRecord{}, ErrAdvisoryUnknown
+	}
+
+	copy(entry.Advisories[position:], entry.Advisories[position+1:])
+	last := len(entry.Advisories) - 1
+	entry.Advisories[last] = ""
+	entry.Advisories = entry.Advisories[:last]
+
+	c.revision++
+	entry.Revision = c.revision
+	entry.Generation = c.generation
+	c.stats.Resolved++
+	c.stats.Revision = c.revision
+	return componentRecord(entry), nil
 }
 
 // VulnerabilityCount reports how many advisories one live component records.
 func (c *SBOMComponentCache) VulnerabilityCount(componentID string) int {
-	return 0
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	entry := c.components[componentID]
+	if entry == nil || entry.Removed {
+		return 0
+	}
+	return len(entry.Advisories)
 }
 
 // RotateGeneration advances the cache generation and returns the new value.
 func (c *SBOMComponentCache) RotateGeneration() uint64 {
-	return 0
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.generation++
+	c.stats.Generation = c.generation
+	return c.generation
 }
 
 // Generation returns the current cache generation.
 func (c *SBOMComponentCache) Generation() uint64 {
-	return 0
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.generation
 }
 
 // Revision returns the cache wide component revision that records are stamped
 // with.
 func (c *SBOMComponentCache) Revision() uint64 {
-	return 0
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.revision
 }
 
 // Compact reclaims component tombstones whose retention window is exhausted
 // and rebuilds the version index from the live components. Records inside the
 // window must not be touched.
 func (c *SBOMComponentCache) Compact() (CompactReport, error) {
-	return CompactReport{}, errNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	retention := uint64(c.cfg.RetentionGenerations)
+	reclaimed := 0
+	for componentID, entry := range c.components {
+		if !entry.Removed || c.generation < entry.RemovedAt {
+			continue
+		}
+		if c.generation-entry.RemovedAt > retention {
+			delete(c.components, componentID)
+			reclaimed++
+		}
+	}
+
+	index := make(map[string][]string, len(c.versionIndex))
+	remainingComponents := 0
+	for _, entry := range c.components {
+		if entry.Removed {
+			continue
+		}
+		remainingComponents++
+		index[entry.Name] = append(index[entry.Name], entry.ComponentID)
+	}
+	for name, ids := range index {
+		sort.Slice(ids, func(left, right int) bool {
+			return compareVersions(c.components[ids[left]].Version, c.components[ids[right]].Version) < 0
+		})
+		index[name] = ids
+	}
+	c.versionIndex = index
+
+	report := CompactReport{
+		ReclaimedComponents: reclaimed,
+		RemainingComponents: remainingComponents,
+		RemainingNames:      len(index),
+		Generation:          c.generation,
+	}
+	c.stats.Components = remainingComponents
+	c.stats.Names = len(index)
+	c.stats.Compactions++
+	c.stats.ReclaimedComponents += reclaimed
+	c.lastCompaction = report
+	return report, nil
 }
 
 // LastCompaction reports the outcome of the latest compaction pass.
 func (c *SBOMComponentCache) LastCompaction() CompactReport {
-	return CompactReport{}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.lastCompaction
 }
 
 // Stats reports the counters of the cache.
 func (c *SBOMComponentCache) Stats() Stats {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.stats
 }
 
 // Snapshot exports the whole cache as opaque bytes.
 func (c *SBOMComponentCache) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	snapshot := componentCacheSnapshot{
+		Config:         c.cfg,
+		Generation:     c.generation,
+		Revision:       c.revision,
+		Stats:          c.stats,
+		LastCompaction: c.lastCompaction,
+		Components:     make([]componentEntry, 0, len(c.components)),
+	}
+	for _, entry := range c.components {
+		copied := *entry
+		copied.Advisories = append([]string(nil), entry.Advisories...)
+		snapshot.Components = append(snapshot.Components, copied)
+	}
+	sort.Slice(snapshot.Components, func(left, right int) bool {
+		return snapshot.Components[left].ComponentID < snapshot.Components[right].ComponentID
+	})
+	return marshalComponentCacheSnapshot(snapshot)
 }
 
 // Restore replaces the whole cache with an opaque snapshot. A malformed,
 // truncated or empty snapshot is rejected as a whole; the current components,
 // version index, revision, generation and counters stay untouched.
 func (c *SBOMComponentCache) Restore(data []byte) error {
-	return errNotImplemented
+	if len(data) == 0 {
+		return ErrBadSnapshot
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var snapshot componentCacheSnapshot
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		return ErrBadSnapshot
+	}
+	if err := validateComponentSnapshot(&snapshot); err != nil {
+		return ErrBadSnapshot
+	}
+
+	components := make(map[string]*componentEntry, len(snapshot.Components))
+	index := make(map[string][]string, len(snapshot.Components))
+	for indexInSnapshot := range snapshot.Components {
+		entry := snapshot.Components[indexInSnapshot]
+		if entry.Advisories == nil {
+			entry.Advisories = []string{}
+		} else {
+			entry.Advisories = append([]string(nil), entry.Advisories...)
+		}
+		components[entry.ComponentID] = &entry
+		if !entry.Removed {
+			index[entry.Name] = append(index[entry.Name], entry.ComponentID)
+		}
+	}
+	for name, ids := range index {
+		sort.Slice(ids, func(left, right int) bool {
+			return compareVersions(components[ids[left]].Version, components[ids[right]].Version) < 0
+		})
+		index[name] = ids
+	}
+
+	c.cfg = snapshot.Config
+	c.generation = snapshot.Generation
+	c.revision = snapshot.Revision
+	c.components = components
+	c.versionIndex = index
+	c.stats = snapshot.Stats
+	c.lastCompaction = snapshot.LastCompaction
+	return nil
 }
 
 // validConfig reports whether the bounds are usable.
@@ -382,6 +742,117 @@ func insertVersionID(ids []string, target string, components map[string]*compone
 	copy(ids[position+1:], ids[position:])
 	ids[position] = target
 	return ids
+}
+
+func removeVersionID(ids []string, target string) []string {
+	for position, componentID := range ids {
+		if componentID != target {
+			continue
+		}
+		copy(ids[position:], ids[position+1:])
+		last := len(ids) - 1
+		ids[last] = ""
+		return ids[:last]
+	}
+	return ids
+}
+
+func versionIndexContains(ids []string, version string, components map[string]*componentEntry, excludedID string) bool {
+	position := sort.Search(len(ids), func(index int) bool {
+		return compareVersions(components[ids[index]].Version, version) >= 0
+	})
+	for index := position; index < len(ids); index++ {
+		entry := components[ids[index]]
+		if compareVersions(entry.Version, version) != 0 {
+			break
+		}
+		if ids[index] != excludedID {
+			return true
+		}
+	}
+	return false
+}
+
+func validateComponentSnapshot(snapshot *componentCacheSnapshot) error {
+	if !validConfig(snapshot.Config) || snapshot.Generation == 0 {
+		return ErrBadSnapshot
+	}
+
+	seenComponentIDs := make(map[string]struct{}, len(snapshot.Components))
+	liveNames := make(map[string]struct{})
+	liveVersions := make(map[string]map[[3]uint64]struct{})
+	liveComponents := 0
+	maxRevision := uint64(0)
+
+	for index := range snapshot.Components {
+		entry := &snapshot.Components[index]
+		if entry.ComponentID == "" || entry.Name == "" || entry.Version == "" || entry.License == "" {
+			return ErrBadSnapshot
+		}
+		versionParts, ok := parseVersion(entry.Version)
+		if !ok {
+			return ErrBadSnapshot
+		}
+		if entry.Revision == 0 || entry.Generation == 0 || entry.Generation > snapshot.Generation {
+			return ErrBadSnapshot
+		}
+		if entry.State != ComponentActive && entry.State != ComponentRemoved {
+			return ErrBadSnapshot
+		}
+		if entry.Removed != (entry.State == ComponentRemoved) {
+			return ErrBadSnapshot
+		}
+		if _, duplicated := seenComponentIDs[entry.ComponentID]; duplicated {
+			return ErrBadSnapshot
+		}
+		seenComponentIDs[entry.ComponentID] = struct{}{}
+		if entry.Revision > maxRevision {
+			maxRevision = entry.Revision
+		}
+
+		seenAdvisories := make(map[string]struct{}, len(entry.Advisories))
+		for _, advisoryID := range entry.Advisories {
+			if advisoryID == "" {
+				return ErrBadSnapshot
+			}
+			if _, duplicated := seenAdvisories[advisoryID]; duplicated {
+				return ErrBadSnapshot
+			}
+			seenAdvisories[advisoryID] = struct{}{}
+		}
+
+		if entry.Removed {
+			if entry.RemovedAt == 0 || entry.RemovedAt > snapshot.Generation {
+				return ErrBadSnapshot
+			}
+			continue
+		}
+		if entry.RemovedAt != 0 {
+			return ErrBadSnapshot
+		}
+		liveComponents++
+		liveNames[entry.Name] = struct{}{}
+		versions := liveVersions[entry.Name]
+		if versions == nil {
+			versions = make(map[[3]uint64]struct{})
+			liveVersions[entry.Name] = versions
+		}
+		if _, duplicated := versions[versionParts]; duplicated {
+			return ErrBadSnapshot
+		}
+		versions[versionParts] = struct{}{}
+	}
+
+	if snapshot.Stats.Components != liveComponents || snapshot.Stats.Names != len(liveNames) {
+		return ErrBadSnapshot
+	}
+	if snapshot.Stats.Generation != snapshot.Generation || snapshot.Stats.Revision != snapshot.Revision {
+		return ErrBadSnapshot
+	}
+	if snapshot.Revision < maxRevision || snapshot.LastCompaction.Generation > snapshot.Generation {
+		return ErrBadSnapshot
+	}
+	return nil
 }
 
 // marshalComponentCacheSnapshot encodes a snapshot.
