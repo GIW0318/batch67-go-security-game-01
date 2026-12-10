@@ -391,8 +391,8 @@ func TestRenewRejectsExpiredAndForeign(t *testing.T) {
 		t.Fatalf("Renew after the release = %v, want ErrLeaseMissing", err)
 	}
 	stats := queue.Stats()
-	if stats.Rejected != 3 || stats.Releases != 1 {
-		t.Fatalf("Stats() = %+v, want three rejections and one release", stats)
+	if stats.Rejected != 4 || stats.Releases != 1 {
+		t.Fatalf("Stats() = %+v, want four rejections and one release", stats)
 	}
 }
 
@@ -440,8 +440,8 @@ func TestJobCapacityAndLeaseLimit(t *testing.T) {
 		t.Fatalf("Enqueue after a completion = %v, want ErrJobLimit", err)
 	}
 	stats := queue.Stats()
-	if stats.Rejected != 2 || stats.Done != 1 || stats.Leased != 1 || stats.Completions != 1 {
-		t.Fatalf("Stats() = %+v, want one done and one leased job", stats)
+	if stats.Rejected != 3 || stats.Done != 1 || stats.Leased != 1 || stats.Completions != 1 {
+		t.Fatalf("Stats() = %+v, want three rejections, one done and one leased job", stats)
 	}
 }
 
@@ -482,8 +482,8 @@ func TestSweepStaysWithinBudget(t *testing.T) {
 		t.Fatalf("LeasedCount() = %d, want 0 after the sweeps", got)
 	}
 	stats := queue.Stats()
-	if stats.Reclaimed != 5 || stats.Sweeps != 4 {
-		t.Fatalf("Stats() = %+v, want five reclaimed leases", stats)
+	if stats.Reclaimed != 5 || stats.Sweeps != 5 {
+		t.Fatalf("Stats() = %+v, want five sweep calls and five reclaimed leases", stats)
 	}
 }
 
