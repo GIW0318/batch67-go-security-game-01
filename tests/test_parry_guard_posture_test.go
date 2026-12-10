@@ -229,19 +229,19 @@ func TestConsecutiveParryCostRises(t *testing.T) {
 	board := newGuardBoard(t, testGuardConfig())
 	raiseGuard(t, board, "alice", 100)
 	first := commitGuardParry(t, board, beginGuardParry(t, board, "alice", "attack-1").TicketID)
-	if first.Cost != 5 || first.Posture != 95 || first.Streak != 1 || first.Broken || first.Revision != 1 {
-		t.Fatalf("first parry = %+v, want cost 5 leaving posture 95 at revision 1", first)
+	if first.Cost != 5 || first.Posture != 95 || first.Streak != 1 || first.Broken || first.Revision != 2 {
+		t.Fatalf("first parry = %+v, want cost 5 leaving posture 95 at revision 2", first)
 	}
 	if left, _ := board.WindowLeft("alice"); left != 7 {
 		t.Fatalf("WindowLeft(alice) = %d, want 7", left)
 	}
 	second := commitGuardParry(t, board, beginGuardParry(t, board, "alice", "attack-2").TicketID)
-	if second.Cost != 8 || second.Posture != 87 || second.Streak != 2 || second.Revision != 2 {
-		t.Fatalf("second parry = %+v, want cost 8 leaving posture 87 at revision 2", second)
+	if second.Cost != 8 || second.Posture != 87 || second.Streak != 2 || second.Revision != 3 {
+		t.Fatalf("second parry = %+v, want cost 8 leaving posture 87 at revision 3", second)
 	}
 	third := commitGuardParry(t, board, beginGuardParry(t, board, "alice", "attack-3").TicketID)
-	if third.Cost != 11 || third.Posture != 76 || third.Streak != 3 || third.Revision != 3 {
-		t.Fatalf("third parry = %+v, want cost 11 leaving posture 76 at revision 3", third)
+	if third.Cost != 11 || third.Posture != 76 || third.Streak != 3 || third.Revision != 4 {
+		t.Fatalf("third parry = %+v, want cost 11 leaving posture 76 at revision 4", third)
 	}
 	view, ok := board.Guard("alice")
 	if !ok || view.NextCost != 14 || view.WindowLeft != 5 || view.Parries != 3 {
@@ -260,7 +260,7 @@ func TestConsecutiveParryCostRises(t *testing.T) {
 		t.Fatalf("ParryLog costs = %+v, want the rising cost curve and posture 76", entries)
 	}
 	stats := board.Stats()
-	if stats.Parries != 3 || stats.PostureSpent != 24 || stats.Rejected != 0 || stats.Revision != 3 {
+	if stats.Parries != 3 || stats.PostureSpent != 24 || stats.Rejected != 0 || stats.Revision != 4 {
 		t.Fatalf("Stats() = %+v, want three parries spending 24 posture", stats)
 	}
 	if got := board.ParryCount("alice"); got != 3 {
