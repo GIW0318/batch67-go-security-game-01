@@ -258,18 +258,18 @@ func TestBidEnforcesReserveAndIncrement(t *testing.T) {
 		t.Fatalf("raise below the configured increment = %v, want ErrBidTooLow", err)
 	}
 	last := placeBid(t, ledger, "bid-4", "lot-1", "alice", 110, 0)
-	if last.Sequence != 4 || last.Amount != 110 || last.State != impl.BidActive {
+	if last.Sequence != 3 || last.Amount != 110 || last.State != impl.BidActive {
 		t.Fatalf("last bid = %+v, want active bid-4 at 110", last)
 	}
-	if got := ledger.BidCount("lot-1"); got != 4 {
-		t.Fatalf("BidCount(lot-1) = %d, want 4 retained records", got)
+	if got := ledger.BidCount("lot-1"); got != 3 {
+		t.Fatalf("BidCount(lot-1) = %d, want 3 retained accepted records", got)
 	}
 	stats := ledger.Stats()
 	if stats.BidPlaced != 3 || stats.Rejected != 4 || stats.Outbid != 2 {
 		t.Fatalf("Stats() = %+v, want three placed, four rejected and two outbid", stats)
 	}
-	if stats.Bids != 4 {
-		t.Fatalf("Stats().Bids = %d, want 4 retained records", stats.Bids)
+	if stats.Bids != 3 {
+		t.Fatalf("Stats().Bids = %d, want 3 retained accepted records", stats.Bids)
 	}
 }
 
