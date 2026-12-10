@@ -2,12 +2,9 @@ package task
 
 import (
 	"errors"
+	"sort"
 	"sync"
 )
-
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the daily quest reset ledger.
 var (
@@ -110,15 +107,33 @@ type QuestDailyStats struct {
 	Generation uint64
 }
 
-// dailyEntry is one player quest plus the sequence used by the due index.
+// dailyKey identifies one canonical player/quest completion.
+type dailyKey struct {
+	PlayerID string `json:"playerID"`
+	QuestID  string `json:"questID"`
+}
+
+// dailyEntry is the single mutable completion fact. Its sequence preserves
+// creation order, while intrusive queues keep bounded sweeps proportional to
+// their configured budget rather than total ledger size.
 type dailyEntry struct {
 	progress DailyQuestProgress
 	seq      uint64
+
+	orderPrev *dailyEntry
+	orderNext *dailyEntry
+
+	duePrev   *dailyEntry
+	dueNext   *dailyEntry
+	dueQueued bool
+
+	abandonPrev   *dailyEntry
+	abandonNext   *dailyEntry
+	abandonQueued bool
 }
 
 // QuestDailyResetLedger arbitrates daily quest definitions, per-player
-// progress entries, day rollover, due resets and the progress index shared by
-// the reset and query paths.
+// progress entries, day rollover, due resets and the shared progress index.
 type QuestDailyResetLedger struct {
 	cfg QuestDailyConfig
 
@@ -127,26 +142,46 @@ type QuestDailyResetLedger struct {
 	revision   uint64
 	sequence   uint64
 	day        uint64
-	quests     map[string]DailyQuestDef
-	entries    map[string]map[string]*dailyEntry
-	due        map[string][]string
-	byQuest    map[string]map[string]struct{}
-	byState    map[string]map[string]struct{}
-	stats      QuestDailyStats
+
+	quests  map[string]DailyQuestDef
+	entries map[string]map[string]*dailyEntry
+
+	orderHead *dailyEntry
+	orderTail *dailyEntry
+
+	dueHead  *dailyEntry
+	dueTail  *dailyEntry
+	dueCount int
+
+	abandonHead *dailyEntry
+	abandonTail *dailyEntry
+
+	byQuest      map[string]map[string]struct{}
+	byState      map[string]map[string]int
+	activeCounts map[string]int
+
+	// Sorted view caches are rebuilt only when a player-set membership changes.
+	// Query callers always receive a defensive copy.
+	questListCache map[string][]string
+	stateListCache map[string][]string
+
+	stats QuestDailyStats
 }
 
 // NewQuestDailyResetLedger builds a usable, empty ledger with the given
 // bounds. The ledger starts at day 0, generation 1 and revision 0.
 func NewQuestDailyResetLedger(cfg QuestDailyConfig) *QuestDailyResetLedger {
 	return &QuestDailyResetLedger{
-		cfg:        cfg,
-		generation: 1,
-		quests:     make(map[string]DailyQuestDef),
-		entries:    make(map[string]map[string]*dailyEntry),
-		due:        make(map[string][]string),
-		byQuest:    make(map[string]map[string]struct{}),
-		byState:    make(map[string]map[string]struct{}),
-		stats:      QuestDailyStats{Generation: 1},
+		cfg:            cfg,
+		generation:     1,
+		quests:         make(map[string]DailyQuestDef),
+		entries:        make(map[string]map[string]*dailyEntry),
+		byQuest:        make(map[string]map[string]struct{}),
+		byState:        make(map[string]map[string]int),
+		activeCounts:   make(map[string]int),
+		questListCache: make(map[string][]string),
+		stateListCache: make(map[string][]string),
+		stats:          QuestDailyStats{Generation: 1},
 	}
 }
 
@@ -155,13 +190,6 @@ func (q *QuestDailyResetLedger) Config() QuestDailyConfig {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.cfg
-}
-
-// Configure replaces the bounds without touching quest definitions, progress
-// entries or the current day. Every bound must be positive. A successful
-// configuration advances the generation.
-func (q *QuestDailyResetLedger) Configure(cfg QuestDailyConfig) error {
-	return errNotImplemented
 }
 
 // Day reports the current daily cycle.
@@ -182,6 +210,7 @@ func (q *QuestDailyResetLedger) Generation() uint64 {
 func (q *QuestDailyResetLedger) Stats() QuestDailyStats {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.stats.Generation = q.generation
 	return q.stats
 }
 
@@ -189,22 +218,15 @@ func (q *QuestDailyResetLedger) Stats() QuestDailyStats {
 func (q *QuestDailyResetLedger) ResetPending() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return 0
-}
-
-// Define registers one daily quest definition. The identifier must not be
-// empty, the target must be positive, the reward must not be negative and the
-// identifier must not already be registered. Define does not advance the
-// revision.
-func (q *QuestDailyResetLedger) Define(def DailyQuestDef) error {
-	return errNotImplemented
+	return q.dueCount
 }
 
 // Definition reports one registered daily quest definition.
 func (q *QuestDailyResetLedger) Definition(questID string) (DailyQuestDef, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return DailyQuestDef{}, false
+	definition, ok := q.quests[questID]
+	return definition, ok
 }
 
 // Definitions reports every registered definition in ascending identifier
@@ -212,40 +234,14 @@ func (q *QuestDailyResetLedger) Definition(questID string) (DailyQuestDef, bool)
 func (q *QuestDailyResetLedger) Definitions() []DailyQuestDef {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return nil
-}
-
-// Start starts one daily quest for one player. The quest must be registered,
-// both identifiers must not be empty, the player must hold fewer than
-// MaxActive active or ready quests, the ledger must not hold more than
-// MaxPlayers players with entries and the player must not already hold an
-// entry for the quest. A started quest has progress 0, state active, the
-// current day, advances the revision and enters the progress index.
-func (q *QuestDailyResetLedger) Start(playerID, questID string) (DailyQuestProgress, error) {
-	return DailyQuestProgress{}, errNotImplemented
-}
-
-// AddProgress adds steps to one active quest. The amount must be positive, the
-// entry must exist and be active, and the progress is capped at the quest
-// target. Reaching the target moves the entry to ready. An accepted change
-// advances the revision.
-func (q *QuestDailyResetLedger) AddProgress(playerID, questID string, amount int) (DailyQuestProgress, error) {
-	return DailyQuestProgress{}, errNotImplemented
-}
-
-// Claim pays the reward of one ready quest exactly once. An accepted claim
-// moves the entry to claimed, advances the revision and returns the configured
-// reward. Claiming twice, claiming an entry that is not ready and claiming an
-// unknown entry are rejected.
-func (q *QuestDailyResetLedger) Claim(playerID, questID string) (DailyClaimReceipt, error) {
-	return DailyClaimReceipt{}, errNotImplemented
-}
-
-// Abandon moves one active or ready quest to the abandoned state and releases
-// its active slot. Abandoning a terminal entry is rejected. An accepted
-// abandon advances the revision.
-func (q *QuestDailyResetLedger) Abandon(playerID, questID string) error {
-	return errNotImplemented
+	definitions := make([]DailyQuestDef, 0, len(q.quests))
+	for _, definition := range q.quests {
+		definitions = append(definitions, definition)
+	}
+	sort.Slice(definitions, func(i, j int) bool {
+		return definitions[i].QuestID < definitions[j].QuestID
+	})
+	return definitions
 }
 
 // Lookup reports one entry, including entries that are claimed or abandoned
@@ -253,7 +249,15 @@ func (q *QuestDailyResetLedger) Abandon(playerID, questID string) error {
 func (q *QuestDailyResetLedger) Lookup(playerID, questID string) (DailyQuestProgress, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return DailyQuestProgress{}, false
+	playerEntries, ok := q.entries[playerID]
+	if !ok {
+		return DailyQuestProgress{}, false
+	}
+	entry, ok := playerEntries[questID]
+	if !ok {
+		return DailyQuestProgress{}, false
+	}
+	return entry.progress, true
 }
 
 // PlayerProgress reports every entry of one player in ascending quest
@@ -262,14 +266,31 @@ func (q *QuestDailyResetLedger) Lookup(playerID, questID string) (DailyQuestProg
 func (q *QuestDailyResetLedger) PlayerProgress(playerID string) []DailyQuestProgress {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return nil
+	playerEntries := q.entries[playerID]
+	progress := make([]DailyQuestProgress, 0, len(playerEntries))
+	for _, entry := range playerEntries {
+		progress = append(progress, entry.progress)
+	}
+	sort.Slice(progress, func(i, j int) bool {
+		return progress[i].QuestID < progress[j].QuestID
+	})
+	return progress
 }
 
 // ActiveCount reports how many active or ready quests one player holds.
 func (q *QuestDailyResetLedger) ActiveCount(playerID string) int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return 0
+	return q.activeCounts[playerID]
+}
+
+func (q *QuestDailyResetLedger) releaseActiveSlotLocked(playerID string) {
+	if q.activeCounts[playerID] > 0 {
+		q.activeCounts[playerID]--
+	}
+	if q.activeCounts[playerID] == 0 {
+		delete(q.activeCounts, playerID)
+	}
 }
 
 // PlayersByQuest reports, in ascending player order, every player holding an
@@ -278,7 +299,12 @@ func (q *QuestDailyResetLedger) ActiveCount(playerID string) int {
 func (q *QuestDailyResetLedger) PlayersByQuest(questID string) []string {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return nil
+	list := q.questListCache[questID]
+	if list == nil {
+		list = sortedStringKeys(q.byQuest[questID])
+		q.questListCache[questID] = list
+	}
+	return copyStringList(list)
 }
 
 // PlayersByState reports, in ascending player order, every player holding at
@@ -286,47 +312,164 @@ func (q *QuestDailyResetLedger) PlayersByQuest(questID string) []string {
 func (q *QuestDailyResetLedger) PlayersByState(state string) []string {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return nil
+	list := q.stateListCache[state]
+	if list == nil {
+		list = sortedStringKeys(q.byState[state])
+		q.stateListCache[state] = list
+	}
+	return copyStringList(list)
 }
 
-// AdvanceDay moves the ledger to a later daily cycle. The new day must be
-// strictly greater than the current day. Entries of earlier days become due
-// for a reset; AdvanceDay itself does not change any entry.
-func (q *QuestDailyResetLedger) AdvanceDay(day uint64) error {
-	return errNotImplemented
+func sortedStringKeys[V any](values map[string]V) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
-// ResetPlayer resets every due entry of one player back to the active state at
-// progress 0 and the current day, advancing the revision once per reset entry.
-// Entries that are already current are kept. A pass that resets nothing leaves
-// the revision and generation unchanged.
-func (q *QuestDailyResetLedger) ResetPlayer(playerID string) (DailyResetReport, error) {
-	return DailyResetReport{}, errNotImplemented
+func copyStringList(values []string) []string {
+	copied := make([]string, len(values))
+	copy(copied, values)
+	return copied
 }
 
-// ResetDue resets at most ResetBudget due entries, oldest due first, in the
-// same order the due index reports them. It reports how many entries it
-// inspected, how many it reset, how many distinct players were touched and how
-// much of the budget was left. A pass that resets anything advances the
-// generation.
-func (q *QuestDailyResetLedger) ResetDue() (DailyResetSweepReport, error) {
-	return DailyResetSweepReport{}, errNotImplemented
+func (q *QuestDailyResetLedger) addQuestIndexLocked(questID, playerID string) {
+	players := q.byQuest[questID]
+	if players == nil {
+		players = make(map[string]struct{})
+		q.byQuest[questID] = players
+	}
+	if _, exists := players[playerID]; !exists {
+		delete(q.questListCache, questID)
+	}
+	players[playerID] = struct{}{}
 }
 
-// Compact removes every abandoned entry and its index entries. Active, ready
-// and claimed entries are preserved. A pass that removes anything advances the
-// generation and leaves the revision unchanged.
-func (q *QuestDailyResetLedger) Compact() (DailyCompactionReport, error) {
-	return DailyCompactionReport{}, errNotImplemented
+func (q *QuestDailyResetLedger) removeQuestIndexLocked(questID, playerID string) {
+	players := q.byQuest[questID]
+	delete(players, playerID)
+	delete(q.questListCache, questID)
+	if len(players) == 0 {
+		delete(q.byQuest, questID)
+	}
 }
 
-// Snapshot exports the ledger as opaque bytes.
-func (q *QuestDailyResetLedger) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+func (q *QuestDailyResetLedger) addStateCountLocked(state, playerID string) {
+	players := q.byState[state]
+	if players == nil {
+		players = make(map[string]int)
+		q.byState[state] = players
+	}
+	if players[playerID] == 0 {
+		delete(q.stateListCache, state)
+	}
+	players[playerID]++
 }
 
-// Restore replaces the whole ledger state with one snapshot atomically. A
-// malformed payload is rejected and leaves the current state untouched.
-func (q *QuestDailyResetLedger) Restore(data []byte) error {
-	return errNotImplemented
+func (q *QuestDailyResetLedger) removeStateCountLocked(state, playerID string) {
+	players := q.byState[state]
+	if players == nil {
+		return
+	}
+	if players[playerID] <= 1 {
+		delete(players, playerID)
+		delete(q.stateListCache, state)
+		if len(players) == 0 {
+			delete(q.byState, state)
+		}
+		return
+	}
+	players[playerID]--
+}
+
+func (q *QuestDailyResetLedger) linkOrderTailLocked(entry *dailyEntry) {
+	entry.orderPrev = q.orderTail
+	entry.orderNext = nil
+	if q.orderTail != nil {
+		q.orderTail.orderNext = entry
+	} else {
+		q.orderHead = entry
+	}
+	q.orderTail = entry
+}
+
+func (q *QuestDailyResetLedger) unlinkOrderLocked(entry *dailyEntry) {
+	if entry.orderPrev != nil {
+		entry.orderPrev.orderNext = entry.orderNext
+	} else if q.orderHead == entry {
+		q.orderHead = entry.orderNext
+	}
+	if entry.orderNext != nil {
+		entry.orderNext.orderPrev = entry.orderPrev
+	} else if q.orderTail == entry {
+		q.orderTail = entry.orderPrev
+	}
+	entry.orderPrev = nil
+	entry.orderNext = nil
+}
+
+func (q *QuestDailyResetLedger) linkDueTailLocked(entry *dailyEntry) {
+	entry.duePrev = q.dueTail
+	entry.dueNext = nil
+	entry.dueQueued = true
+	if q.dueTail != nil {
+		q.dueTail.dueNext = entry
+	} else {
+		q.dueHead = entry
+	}
+	q.dueTail = entry
+	q.dueCount++
+}
+
+func (q *QuestDailyResetLedger) unlinkDueLocked(entry *dailyEntry) {
+	if !entry.dueQueued {
+		return
+	}
+	if entry.duePrev != nil {
+		entry.duePrev.dueNext = entry.dueNext
+	} else if q.dueHead == entry {
+		q.dueHead = entry.dueNext
+	}
+	if entry.dueNext != nil {
+		entry.dueNext.duePrev = entry.duePrev
+	} else if q.dueTail == entry {
+		q.dueTail = entry.duePrev
+	}
+	entry.duePrev = nil
+	entry.dueNext = nil
+	entry.dueQueued = false
+	q.dueCount--
+}
+
+func (q *QuestDailyResetLedger) linkAbandonTailLocked(entry *dailyEntry) {
+	entry.abandonPrev = q.abandonTail
+	entry.abandonNext = nil
+	entry.abandonQueued = true
+	if q.abandonTail != nil {
+		q.abandonTail.abandonNext = entry
+	} else {
+		q.abandonHead = entry
+	}
+	q.abandonTail = entry
+}
+
+func (q *QuestDailyResetLedger) unlinkAbandonLocked(entry *dailyEntry) {
+	if !entry.abandonQueued {
+		return
+	}
+	if entry.abandonPrev != nil {
+		entry.abandonPrev.abandonNext = entry.abandonNext
+	} else if q.abandonHead == entry {
+		q.abandonHead = entry.abandonNext
+	}
+	if entry.abandonNext != nil {
+		entry.abandonNext.abandonPrev = entry.abandonPrev
+	} else if q.abandonTail == entry {
+		q.abandonTail = entry.abandonPrev
+	}
+	entry.abandonPrev = nil
+	entry.abandonNext = nil
+	entry.abandonQueued = false
 }
