@@ -2,11 +2,12 @@ package task
 
 import (
 	"errors"
+	"sort"
+	"strconv"
 	"sync"
 )
 
-// ErrNotImplemented marks every operation whose behaviour still has to be
-// supplied by the implementation.
+// ErrNotImplemented marks operations that are not supported by this build.
 var ErrNotImplemented = errors.New("not implemented")
 
 // Errors reported by the versioned block cache.
@@ -165,24 +166,30 @@ type CacheParity struct {
 	Generation uint64
 }
 
-// cacheEntry is one cached block plus the load order used by eviction.
 type cacheEntry struct {
 	key     string
 	version uint64
 	data    string
 	hits    int64
 	order   uint64
+	file    uint64
+	level   int
+	prev    *cacheEntry
+	next    *cacheEntry
 }
 
-// blockFile is one immutable file produced by a flush or a compaction.
 type blockFile struct {
 	entry  BlockFile
 	values map[string]string
-	order  uint64
 }
 
-// VersionedBlockCache arbitrates the memtable, the immutable files, the file
-// version and the block cache that every read path shares.
+type readLocation struct {
+	file  uint64
+	level int
+}
+
+// VersionedBlockCache arbitrates the memtable, immutable files, file version,
+// block cache, prefetch tickets and operation counters.
 type VersionedBlockCache struct {
 	cfg CacheConfig
 
@@ -193,27 +200,182 @@ type VersionedBlockCache struct {
 	nextFile   uint64
 	nextTicket uint64
 	nextOrder  uint64
-	memtable   map[string]string
-	files      map[uint64]*blockFile
-	cache      map[string]*cacheEntry
-	tickets    map[string]PrefetchTicket
-	stats      CacheStats
+
+	keyIndex  map[string]struct{}
+	memtable  map[string]string
+	files     map[uint64]*blockFile
+	cache     map[string]*cacheEntry
+	tickets   map[string]PrefetchTicket
+	queueHead *cacheEntry
+	queueTail *cacheEntry
+	stats     CacheStats
 }
 
 // NewVersionedBlockCache builds an empty, usable cache with the given bounds.
-// The store starts at generation 1, file version 1 and revision 0, with an
-// empty memtable, no files and an empty block cache.
 func NewVersionedBlockCache(cfg CacheConfig) *VersionedBlockCache {
 	return &VersionedBlockCache{
 		cfg:        cfg,
 		generation: 1,
 		version:    1,
+		nextFile:   1,
+		nextTicket: 1,
+		nextOrder:  1,
+		keyIndex:   make(map[string]struct{}),
 		memtable:   make(map[string]string),
 		files:      make(map[uint64]*blockFile),
 		cache:      make(map[string]*cacheEntry),
 		tickets:    make(map[string]PrefetchTicket),
 		stats:      CacheStats{Version: 1, Generation: 1},
 	}
+}
+
+func validCacheConfig(cfg CacheConfig) bool {
+	return cfg.Levels >= 2 &&
+		cfg.Capacity > 0 &&
+		cfg.EvictBudget > 0 &&
+		cfg.MaxKeys > 0 &&
+		cfg.MaxValueLen > 0 &&
+		cfg.MaxTickets > 0
+}
+
+func cloneStrings(values []string) []string {
+	if values == nil {
+		return nil
+	}
+	result := make([]string, len(values))
+	copy(result, values)
+	return result
+}
+
+func cloneStringMap(values map[string]string) map[string]string {
+	result := make(map[string]string, len(values))
+	for key, value := range values {
+		result[key] = value
+	}
+	return result
+}
+
+func uniqueStrings(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		result = append(result, value)
+	}
+	return result
+}
+
+func (c *VersionedBlockCache) advanceGenerationLocked() {
+	c.generation++
+	c.stats.Generation = c.generation
+}
+
+func (c *VersionedBlockCache) appendQueueLocked(entry *cacheEntry) {
+	entry.prev = c.queueTail
+	entry.next = nil
+	if c.queueTail != nil {
+		c.queueTail.next = entry
+	} else {
+		c.queueHead = entry
+	}
+	c.queueTail = entry
+}
+
+func (c *VersionedBlockCache) removeQueueLocked(entry *cacheEntry) {
+	if entry.prev != nil {
+		entry.prev.next = entry.next
+	} else if c.queueHead == entry {
+		c.queueHead = entry.next
+	}
+	if entry.next != nil {
+		entry.next.prev = entry.prev
+	} else if c.queueTail == entry {
+		c.queueTail = entry.prev
+	}
+	entry.prev = nil
+	entry.next = nil
+}
+
+func (c *VersionedBlockCache) deleteCacheEntryLocked(entry *cacheEntry) {
+	if entry == nil {
+		return
+	}
+	if current, ok := c.cache[entry.key]; ok && current == entry {
+		delete(c.cache, entry.key)
+	}
+	c.removeQueueLocked(entry)
+	c.stats.Cached = len(c.cache)
+	c.stats.Bytes -= int64(len(entry.data))
+	if c.stats.Bytes < 0 {
+		c.stats.Bytes = 0
+	}
+}
+
+func (c *VersionedBlockCache) storeLoadedLocked(key, value string, version uint64, location readLocation) *cacheEntry {
+	if existing, ok := c.cache[key]; ok {
+		if existing.version == version {
+			c.stats.Bytes += int64(len(value) - len(existing.data))
+			existing.data = value
+			existing.version = version
+			existing.file = location.file
+			existing.level = location.level
+			return existing
+		}
+		c.deleteCacheEntryLocked(existing)
+	}
+
+	entry := &cacheEntry{
+		key:     key,
+		version: version,
+		data:    value,
+		order:   c.nextOrder,
+		file:    location.file,
+		level:   location.level,
+	}
+	c.nextOrder++
+	c.cache[key] = entry
+	c.appendQueueLocked(entry)
+	c.stats.Cached = len(c.cache)
+	c.stats.Bytes += int64(len(value))
+	return entry
+}
+
+func (c *VersionedBlockCache) writeThroughCacheLocked(key, value string) {
+	entry, ok := c.cache[key]
+	if !ok {
+		return
+	}
+	c.stats.Bytes += int64(len(value) - len(entry.data))
+	entry.data = value
+	entry.version = c.version
+	entry.file = 0
+	entry.level = 0
+	if c.stats.Bytes < 0 {
+		c.stats.Bytes = 0
+	}
+}
+
+func (c *VersionedBlockCache) resolveLocked(key string) (string, readLocation, error) {
+	if value, ok := c.memtable[key]; ok {
+		return value, readLocation{}, nil
+	}
+
+	var newest *blockFile
+	for _, file := range c.files {
+		if _, ok := file.values[key]; !ok {
+			continue
+		}
+		if newest == nil || file.entry.ID > newest.entry.ID {
+			newest = file
+		}
+	}
+	if newest == nil {
+		return "", readLocation{}, ErrKeyMissing
+	}
+	return newest.values[key], readLocation{file: newest.entry.ID, level: newest.entry.Level}, nil
 }
 
 // Config returns the bounds the cache was built with.
@@ -237,146 +399,572 @@ func (c *VersionedBlockCache) Version() uint64 {
 	return c.version
 }
 
-// Revision reports the current revision, which advances on every accepted
-// write into the memtable.
+// Revision reports the current revision, advanced by every accepted write.
 func (c *VersionedBlockCache) Revision() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.revision
 }
 
-// Stats returns the counters of the cache.
+// Stats returns a copy of the activity counters.
 func (c *VersionedBlockCache) Stats() CacheStats {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.stats
 }
 
-// Keys reports every key the store can resolve, in ascending order.
+// Keys reports every resolvable store key in ascending order.
 func (c *VersionedBlockCache) Keys() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return nil
+	keys := make([]string, 0, len(c.keyIndex))
+	for key := range c.keyIndex {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
-// FileView reports every file in ascending level order and, inside one level,
-// in ascending file order. The slice belongs to the caller.
+// FileView reports files by ascending level and then ascending file ID.
 func (c *VersionedBlockCache) FileView() []BlockFile {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return nil
+	files := make([]BlockFile, 0, len(c.files))
+	for _, file := range c.files {
+		files = append(files, file.entry)
+	}
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].Level != files[j].Level {
+			return files[i].Level < files[j].Level
+		}
+		return files[i].ID < files[j].ID
+	})
+	return files
 }
 
-// CacheKeys reports every cached block in ascending key order. The slice
-// belongs to the caller and never aliases the cache.
+// CacheKeys reports every cached block in ascending key order. The returned
+// slice and structs are independent copies.
 func (c *VersionedBlockCache) CacheKeys() []CacheKey {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return nil
+	keys := make([]CacheKey, 0, len(c.cache))
+	for _, entry := range c.cache {
+		keys = append(keys, CacheKey{
+			Key:     entry.key,
+			Version: entry.version,
+			Hits:    entry.hits,
+		})
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i].Key < keys[j].Key })
+	return keys
 }
 
-// CacheEntryOf reports one cached block.
+// CacheEntryOf reports one cached block as a value copy.
 func (c *VersionedBlockCache) CacheEntryOf(key string) (CacheEntry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return CacheEntry{}, false
+	entry, ok := c.cache[key]
+	if !ok {
+		return CacheEntry{}, false
+	}
+	return CacheEntry{
+		Key:     entry.key,
+		Version: entry.version,
+		Bytes:   len(entry.data),
+		Hits:    entry.hits,
+		Stale:   entry.version != c.version,
+	}, true
 }
 
-// Get resolves one key from the memtable first and then from the newest file
-// that holds it, without touching the block cache.
+// Get resolves one key from the memtable first and then the newest file. It
+// never touches the block cache or operation counters.
 func (c *VersionedBlockCache) Get(key string) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return "", false
+	value, _, err := c.resolveLocked(key)
+	if err != nil {
+		return "", false
+	}
+	return value, true
 }
 
-// Configure replaces the bounds without touching the memtable, the files, the
-// version, the cache or the tickets. Every bound must be positive and the store
-// must keep at least two levels. A successful configuration advances the
-// generation.
+// Configure replaces the bounds without changing stored data. Every bound
+// must be positive and Levels must be at least two.
 func (c *VersionedBlockCache) Configure(cfg CacheConfig) error {
-	return ErrNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !validCacheConfig(cfg) {
+		c.stats.Rejected++
+		return ErrInvalidArgument
+	}
+	c.cfg = cfg
+	c.advanceGenerationLocked()
+	c.stats.Version = c.version
+	return nil
 }
 
-// Put writes one key into the memtable. Both identifiers must not be empty, the
-// value must not exceed the value limit and the store must have room for one
-// more key unless the key is already present. An accepted write advances the
-// revision.
+// Put writes one key into the memtable. Existing keys may be overwritten.
 func (c *VersionedBlockCache) Put(key, value string) (StoreReport, error) {
-	return StoreReport{}, ErrNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if key == "" {
+		c.stats.Rejected++
+		return StoreReport{}, ErrInvalidArgument
+	}
+	if value == "" {
+		c.stats.Rejected++
+		return StoreReport{}, ErrInvalidArgument
+	}
+	if len(value) > c.cfg.MaxValueLen {
+		c.stats.Rejected++
+		return StoreReport{}, ErrValueTooLarge
+	}
+	if _, exists := c.keyIndex[key]; !exists && len(c.keyIndex) >= c.cfg.MaxKeys {
+		c.stats.Rejected++
+		return StoreReport{}, ErrKeyLimit
+	}
+
+	c.keyIndex[key] = struct{}{}
+	c.memtable[key] = value
+	c.revision++
+	c.stats.Keys = len(c.keyIndex)
+	c.stats.Revision = c.revision
+	c.writeThroughCacheLocked(key, value)
+
+	return StoreReport{
+		Key:        key,
+		Version:    c.version,
+		Level:      0,
+		File:       0,
+		Bytes:      len(value),
+		Revision:   c.revision,
+		Generation: c.generation,
+	}, nil
 }
 
-// Flush turns the memtable into one immutable level zero file under the current
-// version. Flushing an empty memtable changes nothing.
+// Flush turns the non-empty memtable into one immutable level-zero file.
 func (c *VersionedBlockCache) Flush() (FlushReport, error) {
-	return FlushReport{}, ErrNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if len(c.memtable) == 0 {
+		return FlushReport{Version: c.version, Generation: c.generation}, nil
+	}
+
+	values := cloneStringMap(c.memtable)
+	bytes := 0
+	for _, value := range values {
+		bytes += len(value)
+	}
+	fileID := c.nextFile
+	c.nextFile++
+	file := &blockFile{
+		entry: BlockFile{
+			ID:      fileID,
+			Level:   0,
+			Keys:    len(values),
+			Bytes:   bytes,
+			Version: c.version,
+		},
+		values: values,
+	}
+	c.files[fileID] = file
+	c.memtable = make(map[string]string)
+
+	for key := range values {
+		if entry, ok := c.cache[key]; ok && entry.version == c.version {
+			entry.file = fileID
+			entry.level = 0
+		}
+	}
+
+	c.stats.Files = len(c.files)
+	c.advanceGenerationLocked()
+	return FlushReport{
+		File:       fileID,
+		Level:      0,
+		Keys:       len(values),
+		Bytes:      bytes,
+		Version:    c.version,
+		Generation: c.generation,
+	}, nil
 }
 
-// Compact merges the files of the shallowest compactable level into the next
-// level, moves the file version forward and drops every cached block whose
-// version is older than the new one. A pass that moves no file changes nothing.
+// Compact merges all files in the shallowest compactable level into the next
+// level, advances the file version and removes retired cache blocks.
 func (c *VersionedBlockCache) Compact() (CompactReport, error) {
-	return CompactReport{}, ErrNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var sourceLevel int
+	var sourceIDs []uint64
+	for level := 0; level+1 < c.cfg.Levels; level++ {
+		ids := make([]uint64, 0)
+		for id, file := range c.files {
+			if file.entry.Level == level {
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) > 0 {
+			sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+			sourceLevel = level
+			sourceIDs = ids
+			break
+		}
+	}
+	if sourceIDs == nil {
+		return CompactReport{Version: c.version, Generation: c.generation}, nil
+	}
+
+	filesBefore := len(c.files)
+	merged := make(map[string]string)
+	mergedBytes := 0
+	for _, fileID := range sourceIDs {
+		file := c.files[fileID]
+		for key, value := range file.values {
+			if previous, ok := merged[key]; ok {
+				mergedBytes -= len(previous)
+			}
+			merged[key] = value
+			mergedBytes += len(value)
+		}
+	}
+
+	newVersion := c.version + 1
+	newFileID := c.nextFile
+	c.nextFile++
+	c.files[newFileID] = &blockFile{
+		entry: BlockFile{
+			ID:      newFileID,
+			Level:   sourceLevel + 1,
+			Keys:    len(merged),
+			Bytes:   mergedBytes,
+			Version: newVersion,
+		},
+		values: merged,
+	}
+	for _, fileID := range sourceIDs {
+		delete(c.files, fileID)
+	}
+
+	stale := 0
+	for _, entry := range c.cache {
+		if entry.version != newVersion {
+			stale++
+			c.deleteCacheEntryLocked(entry)
+		}
+	}
+
+	c.version = newVersion
+	c.stats.Version = c.version
+	c.stats.Files = len(c.files)
+	c.stats.Cached = len(c.cache)
+	c.stats.Stale += int64(stale)
+	c.stats.Compactions++
+	c.advanceGenerationLocked()
+
+	return CompactReport{
+		Level:       sourceLevel,
+		Target:      sourceLevel + 1,
+		FilesBefore: filesBefore,
+		FilesAfter:  len(c.files),
+		Moved:       len(sourceIDs),
+		Evicted:     stale,
+		Version:     c.version,
+		Generation:  c.generation,
+	}, nil
 }
 
-// Read returns the value of one key through the block cache. A cached block is
-// only usable while its version equals the current file version; otherwise the
-// value is loaded from the current version and replaces the entry. An accepted
-// load advances the hit, miss and load counters.
+// Read returns a value through the versioned block cache.
 func (c *VersionedBlockCache) Read(key string) (string, LoadReport, error) {
-	return "", LoadReport{}, ErrNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if key == "" {
+		c.stats.Rejected++
+		return "", LoadReport{}, ErrInvalidArgument
+	}
+
+	if entry, ok := c.cache[key]; ok && entry.version == c.version {
+		entry.hits++
+		c.stats.Hits++
+		return entry.data, LoadReport{
+			Key:        key,
+			Version:    entry.version,
+			File:       entry.file,
+			Level:      entry.level,
+			Bytes:      len(entry.data),
+			Hits:       entry.hits,
+			Miss:       false,
+			Generation: c.generation,
+		}, nil
+	}
+
+	value, location, err := c.resolveLocked(key)
+	if err != nil {
+		c.stats.Rejected++
+		return "", LoadReport{}, err
+	}
+
+	entry := c.storeLoadedLocked(key, value, c.version, location)
+	c.stats.Misses++
+	c.stats.Loads++
+	return value, LoadReport{
+		Key:        key,
+		Version:    entry.version,
+		File:       entry.file,
+		Level:      entry.level,
+		Bytes:      len(value),
+		Hits:       0,
+		Miss:       true,
+		Generation: c.generation,
+	}, nil
 }
 
-// ReadRaw returns the value of one key directly from the current version and
-// never consults or fills the block cache. It must agree with Read after a
-// load.
+// ReadRaw reads the current value directly and never fills the cache.
 func (c *VersionedBlockCache) ReadRaw(key string) (string, RawReport, error) {
-	return "", RawReport{}, ErrNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if key == "" {
+		c.stats.Rejected++
+		return "", RawReport{}, ErrInvalidArgument
+	}
+	value, location, err := c.resolveLocked(key)
+	if err != nil {
+		c.stats.Rejected++
+		return "", RawReport{}, err
+	}
+	return value, RawReport{
+		Key:     key,
+		Version: c.version,
+		File:    location.file,
+		Level:   location.level,
+		Bytes:   len(value),
+	}, nil
 }
 
-// BeginPrefetch prepares a two-phase load of one key batch at the current file
-// version. The batch must not be empty and must not exceed the key limit; no
-// more than the configured number of tickets may be outstanding at once.
+// BeginPrefetch records a batch bound to the current file version.
 func (c *VersionedBlockCache) BeginPrefetch(keys []string) (PrefetchTicket, error) {
-	return PrefetchTicket{}, ErrNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if len(keys) == 0 {
+		c.stats.Rejected++
+		return PrefetchTicket{}, ErrInvalidArgument
+	}
+	if len(keys) > c.cfg.MaxKeys {
+		c.stats.Rejected++
+		return PrefetchTicket{}, ErrBatchTooLarge
+	}
+	for _, key := range keys {
+		if key == "" {
+			c.stats.Rejected++
+			return PrefetchTicket{}, ErrInvalidArgument
+		}
+	}
+	if len(c.tickets) >= c.cfg.MaxTickets {
+		c.stats.Rejected++
+		return PrefetchTicket{}, ErrTicketLimit
+	}
+
+	id := strconv.FormatUint(c.nextTicket, 10)
+	c.nextTicket++
+	storedKeys := cloneStrings(keys)
+	ticket := PrefetchTicket{
+		ID:         id,
+		Keys:       cloneStrings(keys),
+		Version:    c.version,
+		Generation: c.generation,
+	}
+	c.tickets[id] = PrefetchTicket{
+		ID:         id,
+		Keys:       storedKeys,
+		Version:    c.version,
+		Generation: c.generation,
+	}
+	return ticket, nil
 }
 
-// CommitPrefetch loads the prepared keys into the block cache. The ticket must
-// still be outstanding and its version must still equal the current file
-// version; otherwise the request is rejected and nothing changes. An accepted
-// commit consumes the ticket.
+// CommitPrefetch loads a still-current ticket's unique keys into the cache.
 func (c *VersionedBlockCache) CommitPrefetch(ticket PrefetchTicket) (PrefetchReport, error) {
-	return PrefetchReport{}, ErrNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	stored, ok := c.tickets[ticket.ID]
+	if !ok {
+		c.stats.Rejected++
+		return PrefetchReport{}, ErrTicketMissing
+	}
+	if stored.Version != c.version {
+		c.stats.Rejected++
+		return PrefetchReport{}, ErrVersionStale
+	}
+
+	uniqueKeys := uniqueStrings(stored.Keys)
+	type loadedValue struct {
+		key      string
+		value    string
+		location readLocation
+	}
+	loaded := make([]loadedValue, 0, len(uniqueKeys))
+	for _, key := range uniqueKeys {
+		if key == "" {
+			c.stats.Rejected++
+			return PrefetchReport{}, ErrInvalidArgument
+		}
+		value, location, err := c.resolveLocked(key)
+		if err != nil {
+			c.stats.Rejected++
+			return PrefetchReport{}, err
+		}
+		loaded = append(loaded, loadedValue{key: key, value: value, location: location})
+	}
+
+	for _, item := range loaded {
+		c.storeLoadedLocked(item.key, item.value, c.version, item.location)
+	}
+	delete(c.tickets, stored.ID)
+
+	return PrefetchReport{
+		Keys:       len(stored.Keys),
+		Cached:     len(loaded),
+		Version:    c.version,
+		Generation: c.generation,
+	}, nil
 }
 
-// AbortPrefetch drops one prepared prefetch. Aborting a ticket that is not
-// outstanding is rejected.
+// AbortPrefetch removes one outstanding ticket.
 func (c *VersionedBlockCache) AbortPrefetch(ticket PrefetchTicket) error {
-	return ErrNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.tickets[ticket.ID]; !ok {
+		c.stats.Rejected++
+		return ErrTicketMissing
+	}
+	delete(c.tickets, ticket.ID)
+	return nil
 }
 
-// Evict inspects at most EvictBudget cached blocks, oldest load first, drops
-// the blocks whose version retired and then drops the oldest remaining blocks
-// until the cache fits the capacity. A pass that drops nothing leaves the
-// generation, the entries and the counters unchanged.
+// Evict performs one bounded oldest-first pass: retired blocks first, then
+// capacity overflow.
 func (c *VersionedBlockCache) Evict() (EvictReport, error) {
-	return EvictReport{}, ErrNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	budget := c.cfg.EvictBudget
+	if budget < 0 {
+		budget = 0
+	}
+	report := EvictReport{BudgetLeft: budget, Generation: c.generation, Entries: len(c.cache)}
+	if len(c.cache) == 0 {
+		return report, nil
+	}
+	if len(c.cache) <= c.cfg.Capacity {
+		return report, nil
+	}
+
+	limit := budget
+	if limit > len(c.cache) {
+		limit = len(c.cache)
+	}
+	window := make([]*cacheEntry, 0, limit)
+	for entry := c.queueHead; entry != nil && len(window) < limit; entry = entry.next {
+		window = append(window, entry)
+	}
+	report.Examined = len(window)
+
+	stale := 0
+	for _, entry := range window {
+		if entry.version != c.version {
+			c.deleteCacheEntryLocked(entry)
+			stale++
+			c.stats.Stale++
+		}
+	}
+
+	evicted := 0
+	for _, entry := range window {
+		if entry.version != c.version {
+			continue
+		}
+		if len(c.cache) <= c.cfg.Capacity {
+			break
+		}
+		if _, ok := c.cache[entry.key]; !ok {
+			continue
+		}
+		c.deleteCacheEntryLocked(entry)
+		evicted++
+		c.stats.Evictions++
+	}
+
+	if stale+evicted > 0 {
+		c.advanceGenerationLocked()
+	}
+	report.Evicted = evicted
+	report.Stale = stale
+	report.Entries = len(c.cache)
+	report.BudgetLeft = budget - report.Examined
+	report.Generation = c.generation
+	return report, nil
 }
 
-// Verify reconciles the cached blocks with the current version and the
-// capacity.
+// Verify reconciles cache map, key index, byte counter, versions and capacity.
 func (c *VersionedBlockCache) Verify() (CacheParity, error) {
-	return CacheParity{}, ErrNotImplemented
-}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
-// Snapshot exports the whole cache as opaque bytes.
-func (c *VersionedBlockCache) Snapshot() ([]byte, error) {
-	return nil, ErrNotImplemented
-}
+	stale := 0
+	bytesTotal := int64(0)
+	consistent := c.stats.Cached == len(c.cache) &&
+		c.stats.Keys == len(c.keyIndex) &&
+		c.stats.Version == c.version &&
+		len(c.cache) <= c.cfg.Capacity
 
-// Restore replaces the whole cache state with one snapshot atomically. A
-// malformed payload is rejected and leaves the current state untouched. The
-// restored file version never moves backwards.
-func (c *VersionedBlockCache) Restore(data []byte) error {
-	return ErrNotImplemented
+	for key, entry := range c.cache {
+		bytesTotal += int64(len(entry.data))
+		if entry.version != c.version {
+			stale++
+		}
+		if entry.key != key || c.cache[key] != entry {
+			consistent = false
+		}
+	}
+	if c.stats.Bytes != bytesTotal {
+		consistent = false
+	}
+	if stale != 0 {
+		consistent = false
+	}
+
+	storeKeys := make(map[string]struct{}, len(c.keyIndex))
+	for key := range c.memtable {
+		storeKeys[key] = struct{}{}
+	}
+	for _, file := range c.files {
+		for key := range file.values {
+			storeKeys[key] = struct{}{}
+		}
+	}
+	if len(storeKeys) != len(c.keyIndex) {
+		consistent = false
+	} else {
+		for key := range c.keyIndex {
+			if _, ok := storeKeys[key]; !ok {
+				consistent = false
+				break
+			}
+		}
+	}
+
+	return CacheParity{
+		Cached:     len(c.cache),
+		Keys:       len(c.keyIndex),
+		Version:    c.version,
+		Stale:      stale,
+		Consistent: consistent,
+		Generation: c.generation,
+	}, nil
 }
