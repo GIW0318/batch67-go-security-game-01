@@ -1,0 +1,376 @@
+package task
+
+import (
+	"errors"
+	"sync"
+)
+
+// ErrNotImplemented marks every operation whose behaviour still has to be
+// supplied by the implementation.
+var ErrNotImplemented = errors.New("not implemented")
+
+// Errors reported by the outbox relay.
+var (
+	ErrInvalidArgument = errors.New("invalid argument")
+	ErrDuplicateEvent  = errors.New("event identifier was already emitted")
+	ErrEventLimit      = errors.New("outbox capacity reached")
+	ErrEventMissing    = errors.New("event sequence is not known")
+	ErrCursorOrder     = errors.New("relay cursor must not move backwards")
+	ErrStaleEpoch      = errors.New("cursor epoch is no longer current")
+	ErrStaleSnapshot   = errors.New("snapshot generation is older than the live relay")
+	ErrBadSnapshot     = errors.New("malformed snapshot")
+)
+
+// RelayConfig bounds one outbox relay. BatchSize is the number of events one
+// relay pass may publish; MaxEvents counts the events the outbox may retain;
+// RetainWindow is how many delivered events stay behind the cursor;
+// SweepBudget is how many delivered events one sweep pass may drop.
+type RelayConfig struct {
+	BatchSize    int
+	MaxEvents    int
+	RetainWindow uint64
+	SweepBudget  int
+}
+
+// EventInfo is the visible state of one outbox event.
+type EventInfo struct {
+	EventID    string
+	Sequence   uint64
+	Payload    string
+	Generation uint64
+}
+
+// EmitReceipt is the outcome of one accepted emit.
+type EmitReceipt struct {
+	EventID    string
+	Sequence   uint64
+	Pending    int
+	Generation uint64
+}
+
+// RelayReport is the outcome of one relay pass.
+type RelayReport struct {
+	From       uint64
+	To         uint64
+	Relayed    int
+	Remaining  int
+	Cursor     uint64
+	Generation uint64
+}
+
+// CursorView is the visible state of the relay cursor.
+type CursorView struct {
+	Cursor     uint64
+	Pending    int
+	Delivered  int
+	Epoch      uint64
+	Generation uint64
+}
+
+// SweepReport is the outcome of one bounded sweep over delivered events.
+type SweepReport struct {
+	Examined   int
+	Dropped    int
+	Retained   int
+	BudgetLeft int
+	Cursor     uint64
+	Epoch      uint64
+	Generation uint64
+}
+
+// RelayStats counts the activity of one relay.
+type RelayStats struct {
+	Emitted    int64
+	Relayed    int64
+	Sweeps     int64
+	Dropped    int64
+	Rejected   int64
+	Pending    int
+	Delivered  int
+	Cursor     uint64
+	Generation uint64
+	Epoch      uint64
+}
+
+// RelayAudit reconciles the cursor with the delivered set.
+type RelayAudit struct {
+	Pending    int
+	Delivered  int
+	Retained   int
+	Cursor     uint64
+	Consistent bool
+	Generation uint64
+	Epoch      uint64
+}
+
+// relayEvent is one stored event plus its delivery flag.
+type relayEvent struct {
+	info      EventInfo
+	delivered bool
+}
+
+// OutboxRelay arbitrates the outbox events, the relay cursor and the
+// delivered set of a transactional outbox.
+type OutboxRelay struct {
+	cfg RelayConfig
+
+	mu         sync.Mutex
+	generation uint64
+	epoch      uint64
+	sequence   uint64
+	cursor     uint64
+	events     []*relayEvent
+	ids        map[string]struct{}
+	stats      RelayStats
+}
+
+// NewOutboxRelay builds an empty outbox at generation 1 and cursor epoch 1.
+// No event is emitted, the cursor is at zero and no event is delivered.
+func NewOutboxRelay(cfg RelayConfig) *OutboxRelay {
+	return &OutboxRelay{
+		cfg:        cfg,
+		generation: 1,
+		epoch:      1,
+		ids:        make(map[string]struct{}),
+		stats: RelayStats{
+			Generation: 1,
+			Epoch:      1,
+		},
+	}
+}
+
+// Config returns the bounds the relay was built with.
+func (r *OutboxRelay) Config() RelayConfig {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cfg
+}
+
+// Generation reports the current state generation.
+func (r *OutboxRelay) Generation() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.generation
+}
+
+// Epoch reports the current cursor epoch.
+func (r *OutboxRelay) Epoch() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.epoch
+}
+
+// Cursor reports how far the relay has delivered.
+func (r *OutboxRelay) Cursor() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cursor
+}
+
+// LastSequence reports the highest sequence the outbox has handed out.
+func (r *OutboxRelay) LastSequence() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.sequence
+}
+
+// Pending reports how many events are not delivered yet.
+func (r *OutboxRelay) Pending() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.pendingLocked()
+}
+
+// EventCount reports how many events the outbox retains, delivered or not.
+func (r *OutboxRelay) EventCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.events)
+}
+
+// Events reports every retained event in ascending sequence order.
+func (r *OutboxRelay) Events() []EventInfo {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	events := make([]EventInfo, 0, len(r.events))
+	for _, event := range r.events {
+		events = append(events, event.info)
+	}
+	return events
+}
+
+// PendingEvents reports every retained event beyond the cursor in ascending
+// sequence order.
+func (r *OutboxRelay) PendingEvents() []EventInfo {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	events := make([]EventInfo, 0, len(r.events))
+	for _, event := range r.events {
+		if event.info.Sequence > r.cursor {
+			events = append(events, event.info)
+		}
+	}
+	return events
+}
+
+// DeliveredList reports every retained delivered event in ascending sequence
+// order.
+func (r *OutboxRelay) DeliveredList() []EventInfo {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	events := make([]EventInfo, 0, len(r.events))
+	for _, event := range r.events {
+		if event.delivered {
+			events = append(events, event.info)
+		}
+	}
+	return events
+}
+
+// CursorOrder reports the delivered sequences in ascending order.
+func (r *OutboxRelay) CursorOrder() []uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	order := make([]uint64, 0, len(r.events))
+	for _, event := range r.events {
+		if event.delivered {
+			order = append(order, event.info.Sequence)
+		}
+	}
+	return order
+}
+
+// CursorView reports the cursor together with the pending and delivered
+// counts.
+func (r *OutboxRelay) CursorView() CursorView {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delivered := 0
+	for _, event := range r.events {
+		if event.delivered {
+			delivered++
+		}
+	}
+	return CursorView{
+		Cursor:     r.cursor,
+		Pending:    r.pendingLocked(),
+		Delivered:  delivered,
+		Epoch:      r.epoch,
+		Generation: r.generation,
+	}
+}
+
+// Emitted reports one retained event by identifier.
+func (r *OutboxRelay) Emitted(eventID string) (EventInfo, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, event := range r.events {
+		if event.info.EventID == eventID {
+			return event.info, true
+		}
+	}
+	return EventInfo{}, false
+}
+
+// Sequence reports one retained event by sequence.
+func (r *OutboxRelay) Sequence(sequence uint64) (EventInfo, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, event := range r.events {
+		if event.info.Sequence == sequence {
+			return event.info, true
+		}
+	}
+	return EventInfo{}, false
+}
+
+// Delivered reports one delivered event by sequence. An event that has been
+// swept reports false.
+func (r *OutboxRelay) Delivered(sequence uint64) (EventInfo, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, event := range r.events {
+		if event.info.Sequence == sequence && event.delivered {
+			return event.info, true
+		}
+	}
+	return EventInfo{}, false
+}
+
+// Stats returns the counters of the relay.
+func (r *OutboxRelay) Stats() RelayStats {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stats
+}
+
+// pendingLocked counts the retained events beyond the cursor. The caller holds
+// r.mu.
+func (r *OutboxRelay) pendingLocked() int {
+	pending := 0
+	for _, event := range r.events {
+		if event.info.Sequence > r.cursor {
+			pending++
+		}
+	}
+	return pending
+}
+
+// Configure replaces the bounds without touching the events, the cursor or the
+// delivered set. Every bound must be positive and MaxEvents must not be
+// smaller than the number of retained events. Growing or shrinking a bound is
+// accepted. A successful configuration advances the state generation and the
+// cursor epoch.
+func (r *OutboxRelay) Configure(cfg RelayConfig) error {
+	return ErrNotImplemented
+}
+
+// Emit appends one event to the outbox. The identifier and the payload must
+// not be empty, the identifier must not have been emitted before and the
+// outbox must stay within MaxEvents. The identifier is validated and checked
+// for repetition before the event ceiling. The event starts pending.
+func (r *OutboxRelay) Emit(eventID, payload string) (EmitReceipt, error) {
+	return EmitReceipt{}, ErrNotImplemented
+}
+
+// Relay publishes at most BatchSize pending events in ascending sequence
+// order and moves the cursor to the last published sequence. A pass with no
+// pending event changes nothing.
+func (r *OutboxRelay) Relay() (RelayReport, error) {
+	return RelayReport{}, ErrNotImplemented
+}
+
+// RelayThrough publishes every pending event up to and including the given
+// sequence through the direct cursor path. The epoch must equal the current
+// cursor epoch, the sequence must not fall behind the cursor and the sequence
+// must be known. Every published event enters the delivered set.
+func (r *OutboxRelay) RelayThrough(sequence uint64, epoch uint64) (RelayReport, error) {
+	return RelayReport{}, ErrNotImplemented
+}
+
+// Sweep drops at most SweepBudget delivered events that fall behind the
+// retention window, oldest first. Pending events are never dropped. A pass
+// that drops nothing leaves the generation and the epoch unchanged.
+func (r *OutboxRelay) Sweep() (SweepReport, error) {
+	return SweepReport{}, ErrNotImplemented
+}
+
+// Audit reconciles the cursor with the delivered set: every sequence up to the
+// cursor must be delivered, every pending sequence must be beyond the cursor
+// and the cursor must equal the highest delivered sequence.
+func (r *OutboxRelay) Audit() (RelayAudit, error) {
+	return RelayAudit{}, ErrNotImplemented
+}
+
+// Snapshot exports the relay as opaque bytes.
+func (r *OutboxRelay) Snapshot() ([]byte, error) {
+	return nil, ErrNotImplemented
+}
+
+// Restore replaces the whole relay state with one snapshot atomically. A
+// malformed payload is rejected and leaves the current state untouched. A
+// snapshot whose generation is older than the live generation is rejected, so
+// a restored relay never moves its cursor backwards.
+func (r *OutboxRelay) Restore(data []byte) error {
+	return ErrNotImplemented
+}
