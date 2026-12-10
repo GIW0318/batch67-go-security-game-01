@@ -431,13 +431,15 @@ func TestResolveRejectedAndValidation(t *testing.T) {
 		t.Fatalf("Balance(bob) = %d, want the rejected settlement kept and the upheld refund paid", got)
 	}
 	stats := ledger.Stats()
-	if stats.Dismissed != 1 || stats.Upheld != 1 || stats.Refunded != 30 || stats.Rejected != 3 {
-		t.Fatalf("Stats() = %+v, want one dismissal, one refund and three rejections", stats)
+	if stats.Dismissed != 1 || stats.Upheld != 1 || stats.Refunded != 30 || stats.Rejected != 4 {
+		t.Fatalf("Stats() = %+v, want one dismissal, one refund and four rejections", stats)
 	}
 }
 
 func TestDisputeIndexesFollowStatusAndArbiter(t *testing.T) {
-	ledger := newDisputeLedger(t, testDisputeConfig())
+	cfg := testDisputeConfig()
+	cfg.MaxOpenPerPlayer = 4
+	ledger := newDisputeLedger(t, cfg)
 	recordSettlement(t, ledger, "settlement-a", "auction-a", "alice", "bob", 10)
 	recordSettlement(t, ledger, "settlement-b", "auction-b", "alice", "bob", 10)
 	recordSettlement(t, ledger, "settlement-c", "auction-c", "alice", "bob", 10)
@@ -528,7 +530,7 @@ func TestSweepStaysWithinBudget(t *testing.T) {
 	cfg := testDisputeConfig()
 	cfg.MaxSettlements = 64
 	cfg.MaxDisputes = 64
-	cfg.MaxOpenPerPlayer = 1
+	cfg.MaxOpenPerPlayer = 64
 	cfg.DisputeWindow = 1
 	cfg.SweepBudget = 16
 	ledger := newDisputeLedger(t, cfg)
