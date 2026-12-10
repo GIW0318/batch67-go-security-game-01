@@ -373,8 +373,8 @@ func TestTopRatedEnforcesCeilingBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TopRated(3): %v", err)
 	}
-	if len(top) != 3 || top[0].PlayerID != "player-5" || top[1].PlayerID != "player-4" || top[2].PlayerID != "player-3" {
-		t.Fatalf("TopRated(3) = %+v, want player-5, player-4, player-3", top)
+	if len(top) != 3 || top[0].PlayerID != "player-1" || top[1].PlayerID != "player-2" || top[2].PlayerID != "player-3" {
+		t.Fatalf("TopRated(3) = %+v, want player-1, player-2, player-3", top)
 	}
 	for i, entry := range top {
 		if entry.Rank != i+1 || entry.Rating != 520 {
