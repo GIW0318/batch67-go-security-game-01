@@ -1,13 +1,11 @@
 package task
 
 import (
+	"container/heap"
 	"errors"
+	"slices"
 	"sync"
 )
-
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the leaderboard.
 var (
@@ -118,23 +116,27 @@ type LeaderboardStats struct {
 // LeaderboardWindow keeps the score index, the materialised window and the
 // season that couples them.
 type LeaderboardWindow struct {
-	cfg    LeaderboardConfig
-	mu     sync.Mutex
-	season uint64
-	seq    uint64
-	scores map[string]*scoreState
-	window []WindowEntry
-	fresh  bool
-	last   CompactionStatus
-	stats  LeaderboardStats
+	cfg             LeaderboardConfig
+	mu              sync.Mutex
+	season          uint64
+	seq             uint64
+	scores          map[string]*scoreState
+	activeOrder     []*scoreState
+	orderDirty      bool
+	window          []WindowEntry
+	windowRefreshed bool
+	windowFresh     bool
+	lastCompaction  CompactionStatus
+	stats           LeaderboardStats
 }
 
 // scoreState is the private record of one player's best score.
 type scoreState struct {
-	playerID string
-	score    int64
-	season   uint64
-	sequence uint64
+	playerID     string
+	score        int64
+	season       uint64
+	sequence     uint64
+	rankPosition int
 }
 
 // NewLeaderboardWindow builds an empty leaderboard at season one. The visible
@@ -142,14 +144,18 @@ type scoreState struct {
 // first refresh.
 func NewLeaderboardWindow(cfg LeaderboardConfig) *LeaderboardWindow {
 	return &LeaderboardWindow{
-		cfg:    cfg,
-		season: 1,
-		scores: make(map[string]*scoreState),
+		cfg:        cfg,
+		season:     1,
+		scores:     make(map[string]*scoreState),
+		orderDirty: true,
+		stats:      LeaderboardStats{Season: 1},
 	}
 }
 
 // Config returns the bounds the leaderboard was built with.
 func (l *LeaderboardWindow) Config() LeaderboardConfig {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.cfg
 }
 
@@ -158,18 +164,39 @@ func (l *LeaderboardWindow) Config() LeaderboardConfig {
 // configure invalidates the materialised window and keeps the rotation usage
 // already spent in the current season.
 func (l *LeaderboardWindow) Configure(cfg LeaderboardConfig) error {
-	return errNotImplemented
+	if !validLeaderboardConfig(cfg) {
+		return ErrInvalidArgument
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cfg = cfg
+	l.windowFresh = false
+	return nil
 }
 
 // ResizeWindow replaces the window budget. A size outside one through the
 // configured maximum is rejected, and a successful resize invalidates the
 // materialised window.
 func (l *LeaderboardWindow) ResizeWindow(size int) error {
-	return errNotImplemented
+	if size < 1 {
+		return ErrInvalidArgument
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if size > l.cfg.MaxWindowSize {
+		return ErrWindowBudget
+	}
+	l.cfg.WindowSize = size
+	l.windowFresh = false
+	return nil
 }
 
 // WindowSize returns the current window budget.
 func (l *LeaderboardWindow) WindowSize() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.cfg.WindowSize
 }
 
@@ -177,20 +204,45 @@ func (l *LeaderboardWindow) WindowSize() int {
 // recomputes on its own, so a stale window keeps returning its previous
 // entries until the next refresh.
 func (l *LeaderboardWindow) Window() []WindowEntry {
-	return nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return cloneWindowEntries(l.window)
 }
 
 // WindowStatus reports the current season, the window budget, how many entries
 // the materialised window holds, whether it was ever refreshed and whether it
 // is stale.
 func (l *LeaderboardWindow) WindowStatus() WindowReport {
-	return WindowReport{}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return WindowReport{
+		Season:    l.season,
+		Size:      l.cfg.WindowSize,
+		Entries:   len(l.window),
+		Refreshed: l.windowRefreshed,
+		Stale:     !l.windowFresh,
+	}
 }
 
 // RefreshWindow recomputes the visible window from the score index and clears
 // the stale marker.
 func (l *LeaderboardWindow) RefreshWindow() (WindowReport, error) {
-	return WindowReport{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	entries := l.topWindowEntriesLocked(l.cfg.WindowSize)
+	l.window = entries
+	l.windowRefreshed = true
+	l.windowFresh = true
+	l.stats.Refreshes++
+
+	return WindowReport{
+		Season:    l.season,
+		Size:      l.cfg.WindowSize,
+		Entries:   len(entries),
+		Refreshed: true,
+		Stale:     false,
+	}, nil
 }
 
 // SubmitScore registers one score attempt. A player keeps a single record and
@@ -202,7 +254,61 @@ func (l *LeaderboardWindow) RefreshWindow() (WindowReport, error) {
 // earlier season replaces that record at the current season. A successful
 // submission consumes the next sequence number and invalidates the window.
 func (l *LeaderboardWindow) SubmitScore(submission Submission) (ScoreRecord, error) {
-	return ScoreRecord{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if !validSubmission(submission, l.cfg.MaxScore) {
+		return ScoreRecord{}, ErrInvalidArgument
+	}
+
+	l.stats.Submissions++
+	existing := l.scores[submission.PlayerID]
+	if existing != nil && existing.season == l.season && submission.Score <= existing.score {
+		l.stats.Rejected++
+		return ScoreRecord{}, ErrNotImproved
+	}
+
+	if existing == nil {
+		if len(l.scores) >= l.cfg.MaxPlayers {
+			l.stats.Rejected++
+			return ScoreRecord{}, ErrScoreCapacity
+		}
+
+		l.seq++
+		record := &scoreState{
+			playerID:     submission.PlayerID,
+			score:        submission.Score,
+			season:       l.season,
+			sequence:     l.seq,
+			rankPosition: -1,
+		}
+		l.scores[submission.PlayerID] = record
+		l.stats.Players++
+		l.stats.Active++
+		l.stats.Accepted++
+		l.noteTopScoreLocked(record.score)
+		l.orderDirty = true
+		l.windowFresh = false
+		return l.recordViewLocked(record), nil
+	}
+
+	wasActive := existing.season == l.season
+	if !wasActive {
+		l.stats.Expired--
+		l.stats.Active++
+	}
+
+	l.seq++
+	existing.score = submission.Score
+	existing.season = l.season
+	existing.sequence = l.seq
+	existing.rankPosition = -1
+	l.stats.Accepted++
+	l.noteTopScoreLocked(existing.score)
+	l.orderDirty = true
+	l.windowFresh = false
+
+	return l.recordViewLocked(existing), nil
 }
 
 // SubmitBatch validates and applies one batch of submissions. An empty batch,
@@ -212,42 +318,154 @@ func (l *LeaderboardWindow) SubmitScore(submission Submission) (ScoreRecord, err
 // ErrScoreCapacity; on rejection no record changes. Valid submissions that do
 // not improve their record are counted in NotImproved and change nothing.
 func (l *LeaderboardWindow) SubmitBatch(submissions []Submission) (BatchResult, error) {
-	return BatchResult{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if len(submissions) == 0 {
+		return BatchResult{}, ErrInvalidArgument
+	}
+	if len(submissions) > l.cfg.MaxBatch {
+		return BatchResult{}, ErrBatchBudget
+	}
+
+	seen := make(map[string]struct{}, len(submissions))
+	neededSlots := 0
+	for _, submission := range submissions {
+		if !validSubmission(submission, l.cfg.MaxScore) {
+			return BatchResult{}, ErrInvalidArgument
+		}
+		if _, duplicated := seen[submission.PlayerID]; duplicated {
+			return BatchResult{}, ErrInvalidArgument
+		}
+		seen[submission.PlayerID] = struct{}{}
+		if _, exists := l.scores[submission.PlayerID]; !exists {
+			neededSlots++
+		}
+	}
+	if len(l.scores)+neededSlots > l.cfg.MaxPlayers {
+		return BatchResult{}, ErrScoreCapacity
+	}
+
+	l.stats.Submissions += len(submissions)
+	result := BatchResult{}
+	accepted := 0
+
+	for _, submission := range submissions {
+		existing := l.scores[submission.PlayerID]
+		if existing != nil && existing.season == l.season && submission.Score <= existing.score {
+			result.NotImproved++
+			l.stats.Rejected++
+			continue
+		}
+
+		l.seq++
+		if existing == nil {
+			record := &scoreState{
+				playerID:     submission.PlayerID,
+				score:        submission.Score,
+				season:       l.season,
+				sequence:     l.seq,
+				rankPosition: -1,
+			}
+			l.scores[submission.PlayerID] = record
+			l.stats.Players++
+			l.stats.Active++
+			l.noteTopScoreLocked(record.score)
+		} else {
+			if existing.season != l.season {
+				l.stats.Expired--
+				l.stats.Active++
+			}
+			existing.score = submission.Score
+			existing.season = l.season
+			existing.sequence = l.seq
+			existing.rankPosition = -1
+			l.noteTopScoreLocked(existing.score)
+		}
+
+		result.Accepted++
+		accepted++
+		l.stats.Accepted++
+	}
+
+	if accepted > 0 {
+		l.orderDirty = true
+		l.windowFresh = false
+	}
+	return result, nil
 }
 
 // PlayerScore reports one record, expired records included, without exposing
 // the private state behind it.
 func (l *LeaderboardWindow) PlayerScore(playerID string) (ScoreRecord, bool) {
-	return ScoreRecord{}, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	record, ok := l.scores[playerID]
+	if !ok {
+		return ScoreRecord{}, false
+	}
+	return l.recordViewLocked(record), true
 }
 
 // Players reports every active record in rank order.
 func (l *LeaderboardWindow) Players() []ScoreRecord {
-	return nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.ensureActiveOrderLocked()
+	records := make([]ScoreRecord, 0, len(l.activeOrder))
+	for _, record := range l.activeOrder {
+		records = append(records, l.recordViewLocked(record))
+	}
+	return records
 }
 
 // PlayerCount reports how many records the index holds, expired records
 // included.
 func (l *LeaderboardWindow) PlayerCount() int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.scores)
 }
 
 // ActiveCount reports how many records belong to the current season.
 func (l *LeaderboardWindow) ActiveCount() int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.stats.Active
 }
 
 // ExpiredCount reports how many records belong to an earlier season and have
 // not been reclaimed yet.
 func (l *LeaderboardWindow) ExpiredCount() int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.stats.Expired
 }
 
 // RankOf reports the one based rank of one active player. Records from an
 // earlier season are rejected with ErrSeasonStale and unknown or withdrawn
 // players with ErrPlayerNotFound.
 func (l *LeaderboardWindow) RankOf(playerID string) (RankReport, error) {
-	return RankReport{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	record, ok := l.scores[playerID]
+	if !ok {
+		return RankReport{}, ErrPlayerNotFound
+	}
+	if record.season != l.season {
+		return RankReport{}, ErrSeasonStale
+	}
+
+	l.ensureActiveOrderLocked()
+	return RankReport{
+		PlayerID: record.playerID,
+		Rank:     record.rankPosition + 1,
+		Score:    record.score,
+		Season:   record.season,
+	}, nil
 }
 
 // Top reports the leading entries straight from the score index without
@@ -255,25 +473,74 @@ func (l *LeaderboardWindow) RankOf(playerID string) (RankReport, error) {
 // ErrInvalidArgument and a limit above the configured maximum window size with
 // ErrWindowBudget.
 func (l *LeaderboardWindow) Top(limit int) ([]WindowEntry, error) {
-	return nil, errNotImplemented
+	if limit < 1 {
+		return nil, ErrInvalidArgument
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if limit > l.cfg.MaxWindowSize {
+		return nil, ErrWindowBudget
+	}
+
+	entries := l.topWindowEntriesLocked(limit)
+	return entries, nil
 }
 
 // RemoveScore withdraws one record, active or expired, and frees its slot
 // immediately. Unknown players are rejected and a successful removal
 // invalidates the window.
 func (l *LeaderboardWindow) RemoveScore(playerID string) error {
-	return errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	record, ok := l.scores[playerID]
+	if !ok {
+		return ErrPlayerNotFound
+	}
+
+	wasActive := record.season == l.season
+	topScoreNeedsRecompute := wasActive && record.score == l.stats.TopScore
+	delete(l.scores, playerID)
+
+	l.stats.Removals++
+	l.stats.Players--
+	if wasActive {
+		l.stats.Active--
+		if topScoreNeedsRecompute {
+			l.stats.TopScore = l.scanTopScoreLocked()
+		}
+	} else {
+		l.stats.Expired--
+	}
+
+	l.orderDirty = true
+	l.windowFresh = false
+	return nil
 }
 
 // RotateSeason advances the season and returns the new value. Every record of
 // an earlier season becomes expired, so it leaves the rank order and the
 // visible window but keeps occupying a slot until reclaimed.
 func (l *LeaderboardWindow) RotateSeason() uint64 {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.season++
+	l.stats.Season = l.season
+	l.stats.Active = 0
+	l.stats.Expired = len(l.scores)
+	l.stats.TopScore = 0
+	l.activeOrder = l.activeOrder[:0]
+	l.orderDirty = true
+	l.windowFresh = false
+	return l.season
 }
 
 // Season returns the current season.
 func (l *LeaderboardWindow) Season() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.season
 }
 
@@ -282,29 +549,235 @@ func (l *LeaderboardWindow) Season() uint64 {
 // how many expired records are still retained. Reclaiming never changes any
 // active record.
 func (l *LeaderboardWindow) Compact() (CompactionStatus, error) {
-	return CompactionStatus{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	reclaimed := 0
+	for playerID, record := range l.scores {
+		if l.reclaimableLocked(record) {
+			delete(l.scores, playerID)
+			reclaimed++
+		}
+	}
+
+	active := 0
+	expired := 0
+	topScore := int64(0)
+	for _, record := range l.scores {
+		if record.season == l.season {
+			active++
+			if record.score > topScore {
+				topScore = record.score
+			}
+		} else {
+			expired++
+		}
+	}
+
+	l.stats.Players = len(l.scores)
+	l.stats.Active = active
+	l.stats.Expired = expired
+	l.stats.TopScore = topScore
+	l.stats.Compactions++
+	l.stats.Reclaimed += reclaimed
+	l.lastCompaction = CompactionStatus{
+		Applied: reclaimed,
+		Pending: expired,
+		Season:  l.season,
+	}
+	l.orderDirty = true
+	l.windowFresh = false
+
+	return l.lastCompaction, nil
 }
 
 // Compaction reports the outcome of the latest compaction pass.
 func (l *LeaderboardWindow) Compaction() CompactionStatus {
-	return CompactionStatus{}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lastCompaction
 }
 
 // Stats reports the counters of the leaderboard.
 func (l *LeaderboardWindow) Stats() LeaderboardStats {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.stats
 }
 
-// Snapshot exports the whole leaderboard, including the materialised window,
-// as opaque bytes.
-func (l *LeaderboardWindow) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+func validSubmission(submission Submission, maxScore int64) bool {
+	return submission.PlayerID != "" &&
+		submission.Score > 0 &&
+		submission.Score <= maxScore
 }
 
-// Restore replaces the whole leaderboard with an opaque snapshot. A malformed
-// snapshot is rejected without changing the current leaderboard.
-func (l *LeaderboardWindow) Restore(data []byte) error {
-	return errNotImplemented
+func (l *LeaderboardWindow) recordViewLocked(record *scoreState) ScoreRecord {
+	state := ScoreExpired
+	if record.season == l.season {
+		state = ScoreActive
+	}
+	return ScoreRecord{
+		PlayerID: record.playerID,
+		Score:    record.score,
+		Season:   record.season,
+		State:    state,
+		Sequence: record.sequence,
+	}
+}
+
+func (l *LeaderboardWindow) noteTopScoreLocked(score int64) {
+	if score > l.stats.TopScore {
+		l.stats.TopScore = score
+	}
+}
+
+func (l *LeaderboardWindow) scanTopScoreLocked() int64 {
+	topScore := int64(0)
+	for _, record := range l.scores {
+		if record.season == l.season && record.score > topScore {
+			topScore = record.score
+		}
+	}
+	return topScore
+}
+
+func (l *LeaderboardWindow) reclaimableLocked(record *scoreState) bool {
+	return record.season < l.season && l.season-record.season > l.cfg.SeasonRetention
+}
+
+func (l *LeaderboardWindow) ensureActiveOrderLocked() {
+	if !l.orderDirty {
+		return
+	}
+
+	order := l.activeOrder[:0]
+	for _, record := range l.scores {
+		if record.season == l.season {
+			order = append(order, record)
+		}
+	}
+	slices.SortFunc(order, compareScoreRank)
+	for position, record := range order {
+		record.rankPosition = position
+	}
+
+	l.activeOrder = order
+	l.orderDirty = false
+}
+
+const topHeapScanLimit = 64
+
+func (l *LeaderboardWindow) topWindowEntriesLocked(limit int) []WindowEntry {
+	if limit <= 0 {
+		return []WindowEntry{}
+	}
+	if !l.orderDirty {
+		return entriesFromActiveOrder(l.activeOrder, limit)
+	}
+	if limit <= topHeapScanLimit {
+		return l.topEntriesByHeapLocked(limit)
+	}
+	l.ensureActiveOrderLocked()
+	return entriesFromActiveOrder(l.activeOrder, limit)
+}
+
+func entriesFromActiveOrder(order []*scoreState, limit int) []WindowEntry {
+	if len(order) == 0 {
+		return []WindowEntry{}
+	}
+	if limit > len(order) {
+		limit = len(order)
+	}
+	entries := make([]WindowEntry, limit)
+	for position := 0; position < limit; position++ {
+		record := order[position]
+		entries[position] = WindowEntry{
+			PlayerID: record.playerID,
+			Rank:     position + 1,
+			Score:    record.score,
+		}
+	}
+	return entries
+}
+
+func (l *LeaderboardWindow) topEntriesByHeapLocked(limit int) []WindowEntry {
+	candidates := make(rankCandidateHeap, 0, limit)
+	for _, record := range l.scores {
+		if record.season != l.season {
+			continue
+		}
+		if len(candidates) < limit {
+			heap.Push(&candidates, record)
+			continue
+		}
+		if compareScoreRank(record, candidates[0]) < 0 {
+			candidates[0] = record
+			heap.Fix(&candidates, 0)
+		}
+	}
+	if len(candidates) == 0 {
+		return []WindowEntry{}
+	}
+
+	entries := make([]WindowEntry, len(candidates))
+	for position := len(entries) - 1; position >= 0; position-- {
+		record := heap.Pop(&candidates).(*scoreState)
+		entries[position] = WindowEntry{
+			PlayerID: record.playerID,
+			Rank:     position + 1,
+			Score:    record.score,
+		}
+	}
+	return entries
+}
+
+type rankCandidateHeap []*scoreState
+
+func (h rankCandidateHeap) Len() int { return len(h) }
+
+func (h rankCandidateHeap) Less(left int, right int) bool {
+	return compareScoreRank(h[left], h[right]) > 0
+}
+
+func (h rankCandidateHeap) Swap(left int, right int) {
+	h[left], h[right] = h[right], h[left]
+}
+
+func (h *rankCandidateHeap) Push(value any) {
+	*h = append(*h, value.(*scoreState))
+}
+
+func (h *rankCandidateHeap) Pop() any {
+	old := *h
+	last := len(old) - 1
+	value := old[last]
+	*h = old[:last]
+	return value
+}
+
+func compareScoreRank(left *scoreState, right *scoreState) int {
+	if left.score != right.score {
+		if left.score > right.score {
+			return -1
+		}
+		return 1
+	}
+	if left.sequence < right.sequence {
+		return -1
+	}
+	if left.sequence > right.sequence {
+		return 1
+	}
+	return 0
+}
+
+func cloneWindowEntries(entries []WindowEntry) []WindowEntry {
+	if len(entries) == 0 {
+		return nil
+	}
+	cloned := make([]WindowEntry, len(entries))
+	copy(cloned, entries)
+	return cloned
 }
 
 // validLeaderboardConfig reports whether the bounds are usable.
