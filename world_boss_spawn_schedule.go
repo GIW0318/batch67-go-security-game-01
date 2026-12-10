@@ -3,15 +3,12 @@ package task
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
 var errNotImplemented = errors.New("not implemented")
 
-// Errors reported while defining bosses, opening spawn windows and joining
-// them.
 var (
 	ErrInvalidArgument   = errors.New("invalid argument")
 	ErrBossExists        = errors.New("boss already defined")
@@ -28,23 +25,21 @@ var (
 	ErrBadSnapshot       = errors.New("malformed snapshot")
 )
 
-// Spawn window statuses kept by the schedule.
 const (
-	SpawnOpen   = "open"
-	SpawnClosed = "closed"
+	SpawnOpen           = "open"
+	SpawnClosed         = "closed"
+	scheduleSnapshotVer = 1
 )
 
-// WorldBossConfig bounds one world boss schedule.
 type WorldBossConfig struct {
-	MaxBosses        int // boss definitions
-	MaxSpawns        int // spawn windows
-	MaxParticipants  int // participation records
-	MaxCapacity      int // participants one spawn window may carry
-	MaxSpawnsPerBoss int // spawn windows one boss may hold
-	AuditBudget      int // boss index entries inspected by one audit pass
+	MaxBosses        int
+	MaxSpawns        int
+	MaxParticipants  int
+	MaxCapacity      int
+	MaxSpawnsPerBoss int
+	AuditBudget      int
 }
 
-// BossSpec asks to define one world boss.
 type BossSpec struct {
 	BossID        string
 	Capacity      int
@@ -52,7 +47,6 @@ type BossSpec struct {
 	RewardUnits   int
 }
 
-// Boss is the visible definition of one world boss.
 type Boss struct {
 	BossID        string
 	Capacity      int
@@ -63,7 +57,6 @@ type Boss struct {
 	Generation    uint64
 }
 
-// Spawn is the visible state of one spawn window.
 type Spawn struct {
 	SpawnID    string
 	BossID     string
@@ -75,7 +68,6 @@ type Spawn struct {
 	Generation uint64
 }
 
-// SpawnReport is the outcome of opening one spawn window.
 type SpawnReport struct {
 	SpawnID    string
 	BossID     string
@@ -83,11 +75,10 @@ type SpawnReport struct {
 	Capacity   int
 	Joined     int
 	Status     string
-	BossSpawns int // spawn windows the boss holds after this spawn
+	BossSpawns int
 	Generation uint64
 }
 
-// Participant is the visible record of one player joining one spawn window.
 type Participant struct {
 	SpawnID    string
 	BossID     string
@@ -96,7 +87,6 @@ type Participant struct {
 	Generation uint64
 }
 
-// JoinReport is the outcome of joining one spawn window.
 type JoinReport struct {
 	SpawnID     string
 	BossID      string
@@ -104,11 +94,10 @@ type JoinReport struct {
 	Joined      int
 	Capacity    int
 	Status      string
-	PlayerJoins int // participation records the player holds after this join
+	PlayerJoins int
 	Generation  uint64
 }
 
-// BossSummary aggregates the spawn windows of one boss.
 type BossSummary struct {
 	BossID       string
 	Spawns       int
@@ -118,7 +107,6 @@ type BossSummary struct {
 	Generation   uint64
 }
 
-// AuditReport is the outcome of one bounded boss index pass.
 type AuditReport struct {
 	Examined   int
 	Repaired   int
@@ -127,7 +115,6 @@ type AuditReport struct {
 	Generation uint64
 }
 
-// ScheduleStats counts the activity of one world boss schedule.
 type ScheduleStats struct {
 	Bosses       int
 	Spawns       int
@@ -145,309 +132,557 @@ type ScheduleStats struct {
 	Generation   uint64
 }
 
-// bossRecord is one boss definition plus its private spawn index.
+type bossCycleKey struct {
+	bossID string
+	cycle  uint64
+}
+
+type participationKey struct {
+	spawnID  string
+	playerID string
+}
+
 type bossRecord struct {
-	boss     Boss
-	spawnIDs []string
-	gen      uint64
+	boss             Boss
+	spawnIndices     []int
+	lastCycle        uint64
+	gen              uint64
+	openCount        int
+	closedCount      int
+	participantCount int
 }
 
-// spawnRecord is one spawn window plus its private participant index.
-type spawnRecord struct {
-	spawn     Spawn
-	playerIDs []string
-	players   map[string]*Participant
-}
-
-// playerScheduleEntry is the private participation index of one player.
-type playerScheduleEntry struct {
-	spawnIDs []string
-	gen      uint64
-}
-
-// WorldBossSpawnSchedule arbitrates boss definitions, spawn windows and
-// participation together with the boss and player indexes over one shared
-// generation and audit budget.
 type WorldBossSpawnSchedule struct {
 	cfg WorldBossConfig
 
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	generation uint64
 	sequence   uint64
 	cursor     int
-	bosses     map[string]*bossRecord
-	bossIDs    []string
-	spawns     map[string]*spawnRecord
-	spawnIDs   []string
-	players    map[string]*playerScheduleEntry
-	playerIDs  []string
-	lastAudit  AuditReport
-	stats      ScheduleStats
+
+	bosses             []bossRecord
+	bossByID           map[string]int
+	spawns             []Spawn
+	spawnByID          map[string]int
+	joinIndices        [][]int
+	participants       []Participant
+	participationByKey map[participationKey]int
+	playerJoins        map[string][]int
+	cycleByBoss        map[bossCycleKey]int
+
+	lastAudit AuditReport
+	stats     ScheduleStats
 }
 
-// NewWorldBossSpawnSchedule builds a usable, empty schedule with the given
-// bounds. The schedule starts at generation 1.
 func NewWorldBossSpawnSchedule(cfg WorldBossConfig) *WorldBossSpawnSchedule {
 	return &WorldBossSpawnSchedule{
-		cfg:        cfg,
-		generation: 1,
-		bosses:     make(map[string]*bossRecord),
-		spawns:     make(map[string]*spawnRecord),
-		players:    make(map[string]*playerScheduleEntry),
-		stats:      ScheduleStats{Generation: 1},
+		cfg:                cfg,
+		generation:         1,
+		bossByID:           make(map[string]int),
+		spawnByID:          make(map[string]int),
+		joinIndices:        make([][]int, 0),
+		participationByKey: make(map[participationKey]int),
+		playerJoins:        make(map[string][]int),
+		cycleByBoss:        make(map[bossCycleKey]int),
+		stats:              ScheduleStats{Generation: 1},
 	}
 }
 
-// Config returns the bounds the schedule was built with.
+func (s *WorldBossSpawnSchedule) rejectLocked(err error) error {
+	s.stats.Rejected++
+	return err
+}
+
+func (s *WorldBossSpawnSchedule) nextSequenceLocked() uint64 {
+	s.sequence++
+	return s.sequence
+}
+
 func (s *WorldBossSpawnSchedule) Config() WorldBossConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.cfg
 }
 
-// Configure replaces the bounds, advances the generation and leaves every boss,
-// spawn window and participation record in place. Invalid bounds are rejected
-// unchanged.
 func (s *WorldBossSpawnSchedule) Configure(cfg WorldBossConfig) error {
-	return errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !validWorldBossConfig(cfg) {
+		return s.rejectLocked(ErrInvalidArgument)
+	}
+	s.cfg = cfg
+	s.generation++
+	s.stats.Generation = s.generation
+	return nil
 }
 
-// Generation reports the current schedule generation.
 func (s *WorldBossSpawnSchedule) Generation() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.generation
 }
 
-// RotateGeneration advances the generation and reports the new one. Every boss
-// index entry written before the rotation is rebuilt by later audit passes.
 func (s *WorldBossSpawnSchedule) RotateGeneration() uint64 {
-	return 0
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.generation++
+	s.stats.Generation = s.generation
+	s.stats.Rotations++
+	return s.generation
 }
 
-// RegisterBoss defines one world boss with its capacity, respawn cooldown and
-// reward units. Empty identifiers, capacities and rewards outside the bounds
-// and duplicate bosses are rejected.
 func (s *WorldBossSpawnSchedule) RegisterBoss(spec BossSpec) (Boss, error) {
-	return Boss{}, errNotImplemented
-}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-// ReviseBoss replaces the capacity, respawn cooldown and reward units of one
-// boss, advances its version and leaves already opened spawn windows untouched.
-func (s *WorldBossSpawnSchedule) ReviseBoss(bossID string, capacity int, respawnCycles uint64, rewardUnits int) (Boss, error) {
-	return Boss{}, errNotImplemented
-}
-
-// Boss reports one defined boss.
-func (s *WorldBossSpawnSchedule) Boss(bossID string) (Boss, bool) {
-	if rec, ok := s.bosses[bossID]; ok {
-		return rec.boss, true
+	if !validBossSpec(spec, s.cfg) {
+		return Boss{}, s.rejectLocked(ErrInvalidArgument)
 	}
-	return Boss{}, false
+	if _, exists := s.bossByID[spec.BossID]; exists {
+		return Boss{}, s.rejectLocked(ErrBossExists)
+	}
+	if len(s.bosses) >= s.cfg.MaxBosses {
+		return Boss{}, s.rejectLocked(ErrBossLimit)
+	}
+
+	sequence := s.nextSequenceLocked()
+	boss := Boss{
+		BossID:        spec.BossID,
+		Capacity:      spec.Capacity,
+		RespawnCycles: spec.RespawnCycles,
+		RewardUnits:   spec.RewardUnits,
+		Version:       1,
+		Sequence:      sequence,
+		Generation:    s.generation,
+	}
+
+	bossIndex := len(s.bosses)
+	s.bosses = append(s.bosses, bossRecord{boss: boss, gen: s.generation})
+	s.bossByID[spec.BossID] = bossIndex
+	s.stats.Bosses++
+	s.stats.Registered++
+	s.stats.Generation = s.generation
+	return boss, nil
 }
 
-// Bosses reports every defined boss in definition order.
+func (s *WorldBossSpawnSchedule) ReviseBoss(bossID string, capacity int, respawnCycles uint64, rewardUnits int) (Boss, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if bossID == "" || capacity <= 0 || capacity > s.cfg.MaxCapacity ||
+		respawnCycles == 0 || rewardUnits <= 0 {
+		return Boss{}, s.rejectLocked(ErrInvalidArgument)
+	}
+	bossIndex, ok := s.bossByID[bossID]
+	if !ok {
+		return Boss{}, s.rejectLocked(ErrBossMissing)
+	}
+
+	record := &s.bosses[bossIndex]
+	sequence := s.nextSequenceLocked()
+	record.boss.Capacity = capacity
+	record.boss.RespawnCycles = respawnCycles
+	record.boss.RewardUnits = rewardUnits
+	record.boss.Version++
+	record.boss.Sequence = sequence
+	record.boss.Generation = s.generation
+	record.gen = s.generation
+	s.stats.Revised++
+	s.stats.Generation = s.generation
+	return record.boss, nil
+}
+
+func (s *WorldBossSpawnSchedule) Boss(bossID string) (Boss, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	bossIndex, ok := s.bossByID[bossID]
+	if !ok {
+		return Boss{}, false
+	}
+	return s.bosses[bossIndex].boss, true
+}
+
 func (s *WorldBossSpawnSchedule) Bosses() []Boss {
-	if len(s.bossIDs) == 0 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.bosses) == 0 {
 		return nil
 	}
-	out := make([]Boss, 0, len(s.bossIDs))
-	for _, bossID := range s.bossIDs {
-		if rec, ok := s.bosses[bossID]; ok {
-			out = append(out, rec.boss)
-		}
+	out := make([]Boss, 0, len(s.bosses))
+	for i := range s.bosses {
+		out = append(out, s.bosses[i].boss)
 	}
 	return out
 }
 
-// BossCount reports how many bosses are defined.
 func (s *WorldBossSpawnSchedule) BossCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return len(s.bosses)
 }
 
-// Spawn opens one spawn window for a boss in one cycle. The boss must exist,
-// the cycle must respect the respawn cooldown, the same boss and cycle may only
-// be spawned once and both spawn limits must have room.
 func (s *WorldBossSpawnSchedule) Spawn(bossID string, cycle uint64) (SpawnReport, error) {
-	return SpawnReport{}, errNotImplemented
-}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-// SpawnRecord reports one spawn window.
-func (s *WorldBossSpawnSchedule) SpawnRecord(spawnID string) (Spawn, bool) {
-	if rec, ok := s.spawns[spawnID]; ok {
-		return rec.spawn, true
+	if bossID == "" || cycle == 0 {
+		return SpawnReport{}, s.rejectLocked(ErrInvalidArgument)
 	}
-	return Spawn{}, false
+	bossIndex, ok := s.bossByID[bossID]
+	if !ok {
+		return SpawnReport{}, s.rejectLocked(ErrBossMissing)
+	}
+	record := &s.bosses[bossIndex]
+
+	if len(s.spawns) >= s.cfg.MaxSpawns || len(record.spawnIndices) >= s.cfg.MaxSpawnsPerBoss {
+		return SpawnReport{}, s.rejectLocked(ErrSpawnLimit)
+	}
+
+	cycleKey := bossCycleKey{bossID: bossID, cycle: cycle}
+	if _, exists := s.cycleByBoss[cycleKey]; exists {
+		return SpawnReport{}, s.rejectLocked(ErrSpawnExists)
+	}
+	if len(record.spawnIndices) > 0 &&
+		(cycle < record.lastCycle || cycle-record.lastCycle < record.boss.RespawnCycles) {
+		return SpawnReport{}, s.rejectLocked(ErrSpawnCooldown)
+	}
+
+	sequence := s.nextSequenceLocked()
+	spawnID := fmt.Sprintf("spawn-%d", sequence)
+	spawn := Spawn{
+		SpawnID:    spawnID,
+		BossID:     record.boss.BossID,
+		Cycle:      cycle,
+		Capacity:   record.boss.Capacity,
+		Status:     SpawnOpen,
+		Sequence:   sequence,
+		Generation: s.generation,
+	}
+
+	spawnIndex := len(s.spawns)
+	s.spawns = append(s.spawns, spawn)
+	s.spawnByID[spawnID] = spawnIndex
+	s.joinIndices = append(s.joinIndices, nil)
+	record.spawnIndices = append(record.spawnIndices, spawnIndex)
+	record.lastCycle = cycle
+	record.openCount++
+	record.gen = s.generation
+	s.cycleByBoss[cycleKey] = spawnIndex
+
+	s.stats.Spawns++
+	s.stats.Open++
+	s.stats.Spawned++
+	s.stats.Generation = s.generation
+
+	return SpawnReport{
+		SpawnID:    spawnID,
+		BossID:     spawn.BossID,
+		Cycle:      cycle,
+		Capacity:   spawn.Capacity,
+		Status:     SpawnOpen,
+		BossSpawns: len(record.spawnIndices),
+		Generation: s.generation,
+	}, nil
 }
 
-// Spawns reports every spawn window in opening order.
+func (s *WorldBossSpawnSchedule) SpawnRecord(spawnID string) (Spawn, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	spawnIndex, ok := s.spawnByID[spawnID]
+	if !ok {
+		return Spawn{}, false
+	}
+	return s.spawns[spawnIndex], true
+}
+
 func (s *WorldBossSpawnSchedule) Spawns() []Spawn {
-	if len(s.spawnIDs) == 0 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.spawns) == 0 {
 		return nil
 	}
-	out := make([]Spawn, 0, len(s.spawnIDs))
-	for _, spawnID := range s.spawnIDs {
-		if rec, ok := s.spawns[spawnID]; ok {
-			out = append(out, rec.spawn)
-		}
-	}
+	out := make([]Spawn, len(s.spawns))
+	copy(out, s.spawns)
 	return out
 }
 
-// SpawnCount reports how many spawn windows are open or closed.
 func (s *WorldBossSpawnSchedule) SpawnCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return len(s.spawns)
 }
 
-// BossSpawns reports the first limit spawn windows of one boss in opening
-// order. A non-positive limit reports no window.
 func (s *WorldBossSpawnSchedule) BossSpawns(bossID string, limit int) []Spawn {
 	if limit <= 0 {
 		return nil
 	}
-	rec, ok := s.bosses[bossID]
-	if !ok || len(rec.spawnIDs) == 0 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	bossIndex, ok := s.bossByID[bossID]
+	if !ok {
 		return nil
 	}
-	if limit > len(rec.spawnIDs) {
-		limit = len(rec.spawnIDs)
+	record := &s.bosses[bossIndex]
+	if len(record.spawnIndices) == 0 {
+		return nil
 	}
-	out := make([]Spawn, 0, limit)
-	for _, spawnID := range rec.spawnIDs[:limit] {
-		if spawn, ok := s.spawns[spawnID]; ok {
-			out = append(out, spawn.spawn)
-		}
+	available := limit
+	if available > len(record.spawnIndices) {
+		available = len(record.spawnIndices)
+	}
+	out := make([]Spawn, 0, available)
+	for _, spawnIndex := range record.spawnIndices[:available] {
+		out = append(out, s.spawns[spawnIndex])
 	}
 	return out
 }
 
-// CloseSpawn closes one open spawn window. Closed and unknown windows are
-// rejected.
 func (s *WorldBossSpawnSchedule) CloseSpawn(spawnID string) (Spawn, error) {
-	return Spawn{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if spawnID == "" {
+		return Spawn{}, s.rejectLocked(ErrInvalidArgument)
+	}
+	spawnIndex, ok := s.spawnByID[spawnID]
+	if !ok {
+		return Spawn{}, s.rejectLocked(ErrSpawnMissing)
+	}
+	spawn := &s.spawns[spawnIndex]
+	if spawn.Status != SpawnOpen {
+		return Spawn{}, s.rejectLocked(ErrSpawnState)
+	}
+
+	sequence := s.nextSequenceLocked()
+	spawn.Status = SpawnClosed
+	spawn.Sequence = sequence
+	spawn.Generation = s.generation
+
+	record := &s.bosses[s.bossByID[spawn.BossID]]
+	record.openCount--
+	record.closedCount++
+	record.gen = s.generation
+	s.stats.Open--
+	s.stats.Closed++
+	s.stats.Closures++
+	s.stats.Generation = s.generation
+	return *spawn, nil
 }
 
-// Join registers one player in one open spawn window. The window must be open
-// and not full, the player must be new to the window and the participation
-// limit must have room.
 func (s *WorldBossSpawnSchedule) Join(spawnID, playerID string) (JoinReport, error) {
-	return JoinReport{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if spawnID == "" || playerID == "" {
+		return JoinReport{}, s.rejectLocked(ErrInvalidArgument)
+	}
+	spawnIndex, ok := s.spawnByID[spawnID]
+	if !ok {
+		return JoinReport{}, s.rejectLocked(ErrSpawnMissing)
+	}
+	spawn := &s.spawns[spawnIndex]
+	if spawn.Status != SpawnOpen {
+		return JoinReport{}, s.rejectLocked(ErrSpawnState)
+	}
+	if spawn.Joined >= spawn.Capacity {
+		return JoinReport{}, s.rejectLocked(ErrSpawnFull)
+	}
+	key := participationKey{spawnID: spawn.SpawnID, playerID: playerID}
+	if _, exists := s.participationByKey[key]; exists {
+		return JoinReport{}, s.rejectLocked(ErrParticipantExists)
+	}
+	if len(s.participants) >= s.cfg.MaxParticipants {
+		return JoinReport{}, s.rejectLocked(ErrParticipantLimit)
+	}
+
+	sequence := s.nextSequenceLocked()
+	participant := Participant{
+		SpawnID:    spawn.SpawnID,
+		BossID:     spawn.BossID,
+		PlayerID:   playerID,
+		Sequence:   sequence,
+		Generation: s.generation,
+	}
+	participantIndex := len(s.participants)
+	s.participants = append(s.participants, participant)
+	s.participationByKey[key] = participantIndex
+	s.joinIndices[spawnIndex] = append(s.joinIndices[spawnIndex], participantIndex)
+	spawn.Joined++
+	spawn.Generation = s.generation
+
+	playerJoins := append(s.playerJoins[playerID], participantIndex)
+	s.playerJoins[playerID] = playerJoins
+
+	record := &s.bosses[s.bossByID[spawn.BossID]]
+	record.participantCount++
+	record.gen = s.generation
+	s.stats.Participants++
+	s.stats.Joins++
+	s.stats.Generation = s.generation
+
+	return JoinReport{
+		SpawnID:     spawn.SpawnID,
+		BossID:      spawn.BossID,
+		PlayerID:    playerID,
+		Joined:      spawn.Joined,
+		Capacity:    spawn.Capacity,
+		Status:      SpawnOpen,
+		PlayerJoins: len(playerJoins),
+		Generation:  s.generation,
+	}, nil
 }
 
-// Participant reports one participation record.
 func (s *WorldBossSpawnSchedule) Participant(spawnID, playerID string) (Participant, bool) {
-	rec, ok := s.spawns[spawnID]
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	participantIndex, ok := s.participationByKey[participationKey{spawnID: spawnID, playerID: playerID}]
 	if !ok {
 		return Participant{}, false
 	}
-	if participant, ok := rec.players[playerID]; ok {
-		return *participant, true
-	}
-	return Participant{}, false
+	return s.participants[participantIndex], true
 }
 
-// SpawnParticipants reports every participant of one spawn window in join
-// order.
 func (s *WorldBossSpawnSchedule) SpawnParticipants(spawnID string) []Participant {
-	rec, ok := s.spawns[spawnID]
-	if !ok || len(rec.playerIDs) == 0 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	spawnIndex, ok := s.spawnByID[spawnID]
+	if !ok {
 		return nil
 	}
-	out := make([]Participant, 0, len(rec.playerIDs))
-	for _, playerID := range rec.playerIDs {
-		if participant, ok := rec.players[playerID]; ok {
-			out = append(out, *participant)
-		}
+	indices := s.joinIndices[spawnIndex]
+	if len(indices) == 0 {
+		return nil
+	}
+	out := make([]Participant, 0, len(indices))
+	for _, participantIndex := range indices {
+		out = append(out, s.participants[participantIndex])
 	}
 	return out
 }
 
-// PlayerParticipations reports every spawn window one player joined in join
-// order.
 func (s *WorldBossSpawnSchedule) PlayerParticipations(playerID string) []Participant {
-	entry, ok := s.players[playerID]
-	if !ok || len(entry.spawnIDs) == 0 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	indices, ok := s.playerJoins[playerID]
+	if !ok || len(indices) == 0 {
 		return nil
 	}
-	out := make([]Participant, 0, len(entry.spawnIDs))
-	for _, spawnID := range entry.spawnIDs {
-		rec, ok := s.spawns[spawnID]
-		if !ok {
-			continue
-		}
-		if participant, ok := rec.players[playerID]; ok {
-			out = append(out, *participant)
-		}
+	out := make([]Participant, 0, len(indices))
+	for _, participantIndex := range indices {
+		out = append(out, s.participants[participantIndex])
 	}
 	return out
 }
 
-// PlayerJoinCount reports how many spawn windows one player joined.
 func (s *WorldBossSpawnSchedule) PlayerJoinCount(playerID string) int {
-	if entry, ok := s.players[playerID]; ok {
-		return len(entry.spawnIDs)
-	}
-	return 0
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.playerJoins[playerID])
 }
 
-// ParticipationCount reports how many players one spawn window holds.
 func (s *WorldBossSpawnSchedule) ParticipationCount(spawnID string) int {
-	if rec, ok := s.spawns[spawnID]; ok {
-		return len(rec.playerIDs)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	spawnIndex, ok := s.spawnByID[spawnID]
+	if !ok {
+		return 0
 	}
-	return 0
+	return len(s.joinIndices[spawnIndex])
 }
 
-// BossSummary reports the boss aggregate.
 func (s *WorldBossSpawnSchedule) BossSummary(bossID string) (BossSummary, bool) {
-	rec, ok := s.bosses[bossID]
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	bossIndex, ok := s.bossByID[bossID]
 	if !ok {
 		return BossSummary{}, false
 	}
-	summary := BossSummary{BossID: bossID, Spawns: len(rec.spawnIDs), Generation: s.generation}
-	for _, spawnID := range rec.spawnIDs {
-		spawn, ok := s.spawns[spawnID]
-		if !ok {
-			continue
+	record := &s.bosses[bossIndex]
+	return BossSummary{
+		BossID:       bossID,
+		Spawns:       len(record.spawnIndices),
+		Open:         record.openCount,
+		Closed:       record.closedCount,
+		Participants: record.participantCount,
+		Generation:   s.generation,
+	}, true
+}
+
+func (s *WorldBossSpawnSchedule) rebuildBossCountsLocked(record *bossRecord) (open int, closed int, participants int) {
+	for _, spawnIndex := range record.spawnIndices {
+		spawn := &s.spawns[spawnIndex]
+		joined := len(s.joinIndices[spawnIndex])
+		if spawn.Joined != joined {
+			spawn.Joined = joined
 		}
-		switch spawn.spawn.Status {
+		switch spawn.Status {
 		case SpawnOpen:
-			summary.Open++
+			open++
 		case SpawnClosed:
-			summary.Closed++
+			closed++
 		}
-		summary.Participants += len(spawn.playerIDs)
+		participants += joined
 	}
-	return summary, true
+	return open, closed, participants
 }
 
-// Audit rebuilds the visible counters of the next boss index entries. One pass
-// inspects at most AuditBudget boss entries, resumes where the previous pass
-// stopped and never moves spawn windows or participation records.
 func (s *WorldBossSpawnSchedule) Audit() (AuditReport, error) {
-	return AuditReport{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	budget := s.cfg.AuditBudget
+	if budget <= 0 {
+		return AuditReport{}, s.rejectLocked(ErrInvalidArgument)
+	}
+	report := AuditReport{BudgetLeft: budget, Generation: s.generation}
+	if s.cursor < 0 || s.cursor > len(s.bosses) {
+		s.cursor = 0
+	}
+
+	end := s.cursor + budget
+	if end > len(s.bosses) {
+		end = len(s.bosses)
+	}
+	for i := s.cursor; i < end; i++ {
+		record := &s.bosses[i]
+		open, closed, participants := s.rebuildBossCountsLocked(record)
+		stale := record.gen != s.generation
+		mismatch := record.openCount != open || record.closedCount != closed || record.participantCount != participants
+		if stale || mismatch {
+			record.openCount = open
+			record.closedCount = closed
+			record.participantCount = participants
+			record.gen = s.generation
+			report.Repaired++
+		} else {
+			report.Retained++
+		}
+		report.Examined++
+	}
+
+	s.cursor = end
+	if s.cursor >= len(s.bosses) {
+		s.cursor = 0
+	}
+	report.BudgetLeft = budget - report.Examined
+	s.stats.Repaired += int64(report.Repaired)
+	s.lastAudit = report
+	return report, nil
 }
 
-// LastAudit reports the outcome of the most recent audit pass.
 func (s *WorldBossSpawnSchedule) LastAudit() AuditReport {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.lastAudit
 }
 
-// Stats reports the counters of the schedule.
 func (s *WorldBossSpawnSchedule) Stats() ScheduleStats {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.stats
 }
 
-// Snapshot exports the schedule as opaque bytes.
-func (s *WorldBossSpawnSchedule) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
-}
-
-// Restore replaces the whole schedule state with one snapshot atomically. The
-// snapshot carries its own bounds.
-func (s *WorldBossSpawnSchedule) Restore(data []byte) error {
-	return errNotImplemented
-}
-
-// scheduleSnapshot is the serialized form written by Snapshot. It stays
-// unexported so callers cannot address the internal boss or player indexes
-// directly.
 type scheduleSnapshot struct {
 	Version      int
 	Config       WorldBossConfig
@@ -461,17 +696,191 @@ type scheduleSnapshot struct {
 	Stats        ScheduleStats
 }
 
-// validWorldBossConfig reports whether the bounds are usable.
-func validWorldBossConfig(cfg WorldBossConfig) bool {
-	return cfg.MaxBosses > 0 &&
-		cfg.MaxSpawns > 0 &&
-		cfg.MaxParticipants > 0 &&
-		cfg.MaxCapacity > 0 &&
-		cfg.MaxSpawnsPerBoss > 0 &&
-		cfg.AuditBudget > 0
+func (s *WorldBossSpawnSchedule) Snapshot() ([]byte, error) {
+	s.mu.RLock()
+	bosses := make([]Boss, len(s.bosses))
+	for i := range s.bosses {
+		bosses[i] = s.bosses[i].boss
+	}
+	snapshot := scheduleSnapshot{
+		Version:      scheduleSnapshotVer,
+		Config:       s.cfg,
+		Generation:   s.generation,
+		Sequence:     s.sequence,
+		Cursor:       s.cursor,
+		Bosses:       bosses,
+		Spawns:       s.spawns,
+		Participants: s.participants,
+		LastAudit:    s.lastAudit,
+		Stats:        s.stats,
+	}
+	data, err := marshalScheduleSnapshot(snapshot)
+	s.mu.RUnlock()
+	return data, err
 }
 
-// marshalScheduleSnapshot encodes a snapshot.
-func marshalScheduleSnapshot(snap scheduleSnapshot) ([]byte, error) {
-	return json.Marshal(snap)
+func (s *WorldBossSpawnSchedule) Restore(data []byte) error {
+	var snapshot scheduleSnapshot
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		s.countRejectedRestore()
+		return ErrBadSnapshot
+	}
+	next, err := rebuildScheduleSnapshot(&snapshot)
+	if err != nil {
+		s.countRejectedRestore()
+		return ErrBadSnapshot
+	}
+
+	s.mu.Lock()
+	s.cfg = next.cfg
+	s.generation = next.generation
+	s.sequence = next.sequence
+	s.cursor = next.cursor
+	s.bosses = next.bosses
+	s.bossByID = next.bossByID
+	s.spawns = next.spawns
+	s.spawnByID = next.spawnByID
+	s.joinIndices = next.joinIndices
+	s.participants = next.participants
+	s.participationByKey = next.participationByKey
+	s.playerJoins = next.playerJoins
+	s.cycleByBoss = next.cycleByBoss
+	s.lastAudit = next.lastAudit
+	s.stats = next.stats
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *WorldBossSpawnSchedule) countRejectedRestore() {
+	s.mu.Lock()
+	s.stats.Rejected++
+	s.mu.Unlock()
+}
+
+func validWorldBossConfig(cfg WorldBossConfig) bool {
+	return cfg.MaxBosses > 0 && cfg.MaxSpawns > 0 && cfg.MaxParticipants > 0 &&
+		cfg.MaxCapacity > 0 && cfg.MaxSpawnsPerBoss > 0 && cfg.AuditBudget > 0
+}
+
+func validBossSpec(spec BossSpec, cfg WorldBossConfig) bool {
+	return spec.BossID != "" && spec.Capacity > 0 && spec.Capacity <= cfg.MaxCapacity &&
+		spec.RespawnCycles > 0 && spec.RewardUnits > 0
+}
+
+func marshalScheduleSnapshot(snapshot scheduleSnapshot) ([]byte, error) {
+	return json.Marshal(snapshot)
+}
+
+func rebuildScheduleSnapshot(snapshot *scheduleSnapshot) (*WorldBossSpawnSchedule, error) {
+	if snapshot.Version != scheduleSnapshotVer || !validWorldBossConfig(snapshot.Config) || snapshot.Generation == 0 {
+		return nil, ErrBadSnapshot
+	}
+
+	next := NewWorldBossSpawnSchedule(snapshot.Config)
+	next.generation = snapshot.Generation
+	next.sequence = snapshot.Sequence
+	next.cursor = snapshot.Cursor
+	if next.cursor < 0 || next.cursor > len(snapshot.Bosses) {
+		next.cursor = 0
+	}
+	next.lastAudit = snapshot.LastAudit
+	next.stats = snapshot.Stats
+	next.stats.Generation = snapshot.Generation
+
+	for _, boss := range snapshot.Bosses {
+		if boss.BossID == "" || boss.Capacity <= 0 || boss.RespawnCycles == 0 ||
+			boss.RewardUnits <= 0 || boss.Version == 0 || boss.Sequence == 0 || boss.Generation == 0 {
+			return nil, ErrBadSnapshot
+		}
+		if _, exists := next.bossByID[boss.BossID]; exists {
+			return nil, ErrBadSnapshot
+		}
+		bossIndex := len(next.bosses)
+		next.bosses = append(next.bosses, bossRecord{boss: boss, gen: snapshot.Generation})
+		next.bossByID[boss.BossID] = bossIndex
+	}
+
+	for _, spawn := range snapshot.Spawns {
+		if spawn.SpawnID == "" || spawn.BossID == "" || spawn.Cycle == 0 ||
+			spawn.Capacity <= 0 || spawn.Sequence == 0 || spawn.Generation == 0 ||
+			(spawn.Status != SpawnOpen && spawn.Status != SpawnClosed) ||
+			spawn.Joined < 0 || spawn.Joined > spawn.Capacity {
+			return nil, ErrBadSnapshot
+		}
+		bossIndex, ok := next.bossByID[spawn.BossID]
+		if !ok {
+			return nil, ErrBadSnapshot
+		}
+		if _, exists := next.spawnByID[spawn.SpawnID]; exists {
+			return nil, ErrBadSnapshot
+		}
+		cycleKey := bossCycleKey{bossID: spawn.BossID, cycle: spawn.Cycle}
+		if _, exists := next.cycleByBoss[cycleKey]; exists {
+			return nil, ErrBadSnapshot
+		}
+
+		spawnIndex := len(next.spawns)
+		next.spawns = append(next.spawns, spawn)
+		next.spawnByID[spawn.SpawnID] = spawnIndex
+		next.joinIndices = append(next.joinIndices, nil)
+		next.cycleByBoss[cycleKey] = spawnIndex
+
+		record := &next.bosses[bossIndex]
+		record.spawnIndices = append(record.spawnIndices, spawnIndex)
+		if spawn.Cycle > record.lastCycle {
+			record.lastCycle = spawn.Cycle
+		}
+	}
+
+	for _, participant := range snapshot.Participants {
+		if participant.SpawnID == "" || participant.BossID == "" || participant.PlayerID == "" ||
+			participant.Sequence == 0 || participant.Generation == 0 {
+			return nil, ErrBadSnapshot
+		}
+		spawnIndex, ok := next.spawnByID[participant.SpawnID]
+		if !ok {
+			return nil, ErrBadSnapshot
+		}
+		if next.spawns[spawnIndex].BossID != participant.BossID {
+			return nil, ErrBadSnapshot
+		}
+		key := participationKey{spawnID: participant.SpawnID, playerID: participant.PlayerID}
+		if _, exists := next.participationByKey[key]; exists {
+			return nil, ErrBadSnapshot
+		}
+		participantIndex := len(next.participants)
+		next.participants = append(next.participants, participant)
+		next.participationByKey[key] = participantIndex
+		next.joinIndices[spawnIndex] = append(next.joinIndices[spawnIndex], participantIndex)
+		next.playerJoins[participant.PlayerID] = append(next.playerJoins[participant.PlayerID], participantIndex)
+	}
+
+	openCount := 0
+	closedCount := 0
+	for spawnIndex := range next.spawns {
+		joined := len(next.joinIndices[spawnIndex])
+		if next.spawns[spawnIndex].Joined != joined || joined > next.spawns[spawnIndex].Capacity {
+			return nil, ErrBadSnapshot
+		}
+		switch next.spawns[spawnIndex].Status {
+		case SpawnOpen:
+			openCount++
+		case SpawnClosed:
+			closedCount++
+		}
+	}
+
+	for bossIndex := range next.bosses {
+		record := &next.bosses[bossIndex]
+		open, closed, participants := next.rebuildBossCountsLocked(record)
+		record.openCount = open
+		record.closedCount = closed
+		record.participantCount = participants
+	}
+	next.stats.Bosses = len(next.bosses)
+	next.stats.Spawns = len(next.spawns)
+	next.stats.Open = openCount
+	next.stats.Closed = closedCount
+	next.stats.Participants = len(next.participants)
+	return next, nil
 }
