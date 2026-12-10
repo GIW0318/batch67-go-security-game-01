@@ -1,15 +1,13 @@
 package task
 
 import (
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"sort"
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
-
-// Errors reported by the ecology board.
 var (
 	ErrInvalidArgument = errors.New("invalid argument")
 	ErrSpeciesUnknown  = errors.New("species is not registered")
@@ -27,18 +25,14 @@ var (
 	ErrInvariant       = errors.New("board invariant violated")
 )
 
-// EcoConfig bounds one ecology board. Growth is the population added to each
-// living species per natural round and SettleBudget is the number of living
-// species one natural round may settle.
+const snapshotMagic = "ECOPOP01"
+
 type EcoConfig struct {
 	MaxSpecies   int
 	Growth       int
 	SettleBudget int
 }
 
-// SpeciesView reports one species. Generation is the per-species population
-// generation, advanced by every accepted change of that species and required
-// by the settlement calls.
 type SpeciesView struct {
 	SpeciesID  string
 	Population int
@@ -48,13 +42,11 @@ type SpeciesView struct {
 	Revision   uint64
 }
 
-// RelationView names one registered predation relation.
 type RelationView struct {
 	PredatorID string
 	PreyID     string
 }
 
-// PredationReport is the outcome of one accepted predation.
 type PredationReport struct {
 	PredatorID         string
 	PreyID             string
@@ -66,18 +58,16 @@ type PredationReport struct {
 	Revision           uint64
 }
 
-// AdvanceReport is the outcome of one bounded natural round.
 type AdvanceReport struct {
 	Examined   int
 	Grown      int
 	Births     int
 	BudgetLeft int
-	Cursor     int // species index the next round starts at
+	Cursor     int
 	Generation uint64
 	Revision   uint64
 }
 
-// EcoStats counts the activity of one ecology board.
 type EcoStats struct {
 	Species    int
 	Extinct    int
@@ -90,7 +80,6 @@ type EcoStats struct {
 	Revision   uint64
 }
 
-// ecoSpecies is one registered species plus its predation edges.
 type ecoSpecies struct {
 	id         string
 	population int
@@ -100,9 +89,6 @@ type ecoSpecies struct {
 	revision   uint64
 }
 
-// EcologyBoard arbitrates the species chain, per-species capacity, the
-// predation matrix, per-species population generations, the natural rounds and
-// the bounded snapshots.
 type EcologyBoard struct {
 	cfg EcoConfig
 
@@ -110,215 +96,1057 @@ type EcologyBoard struct {
 	generation uint64
 	revision   uint64
 	species    map[string]*ecoSpecies
-	prey       map[string]map[string]struct{}
-	predators  map[string]map[string]struct{}
-	order      []string
+	diet       map[string][]string
+	predators  map[string][]string
+	order      []*ecoSpecies
 	cursor     int
 	stats      EcoStats
 }
 
-// NewEcologyBoard builds a usable, empty board with the given bounds. The
-// board starts at generation 1 and revision 0.
 func NewEcologyBoard(cfg EcoConfig) *EcologyBoard {
 	return &EcologyBoard{
 		cfg:        cfg,
 		generation: 1,
 		species:    make(map[string]*ecoSpecies),
-		prey:       make(map[string]map[string]struct{}),
-		predators:  make(map[string]map[string]struct{}),
+		diet:       make(map[string][]string),
+		predators:  make(map[string][]string),
 		stats:      EcoStats{Generation: 1},
 	}
 }
 
-// Config returns the bounds the board was built with.
+func speciesViewLocked(species *ecoSpecies) SpeciesView {
+	return SpeciesView{
+		SpeciesID:  species.id,
+		Population: species.population,
+		Capacity:   species.capacity,
+		Extinct:    !species.alive,
+		Generation: species.gen,
+		Revision:   species.revision,
+	}
+}
+
+func containsSorted(ids []string, id string) bool {
+	index := searchStrings(ids, id)
+	return index < len(ids) && ids[index] == id
+}
+
+func insertSorted(ids []string, id string) []string {
+	index := searchStrings(ids, id)
+	if index < len(ids) && ids[index] == id {
+		return ids
+	}
+	ids = append(ids, "")
+	copy(ids[index+1:], ids[index:])
+	ids[index] = id
+	return ids
+}
+
+func removeSorted(ids []string, id string) ([]string, bool) {
+	index := searchStrings(ids, id)
+	if index >= len(ids) || ids[index] != id {
+		return ids, false
+	}
+	copy(ids[index:], ids[index+1:])
+	ids[len(ids)-1] = ""
+	return ids[:len(ids)-1], true
+}
+
+func hasDuplicateSorted(ids []string) bool {
+	for index := 1; index < len(ids); index++ {
+		if ids[index-1] == ids[index] {
+			return true
+		}
+	}
+	return false
+}
+
+func searchStrings(ids []string, value string) int {
+	return sort.SearchStrings(ids, value)
+}
+
 func (b *EcologyBoard) Config() EcoConfig {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.cfg
 }
 
-// Configure replaces the bounds without touching species, populations or
-// relations. Every bound must be positive and a successful configuration
-// advances the generation. MaxSpecies may be narrowed below the current
-// species count; existing species are preserved and later registrations are
-// rejected until the chain fits again.
 func (b *EcologyBoard) Configure(cfg EcoConfig) error {
-	return errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if cfg.MaxSpecies <= 0 || cfg.Growth <= 0 || cfg.SettleBudget <= 0 {
+		return ErrInvalidArgument
+	}
+	b.cfg = cfg
+	b.generation++
+	b.stats.Generation = b.generation
+	return nil
 }
 
-// Generation reports the current chain generation of the board.
 func (b *EcologyBoard) Generation() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.generation
 }
 
-// Revision reports the current revision of the board.
 func (b *EcologyBoard) Revision() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.revision
 }
 
-// Stats returns the counters of the board.
 func (b *EcologyBoard) Stats() EcoStats {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.stats
+	stats := b.stats
+	stats.Generation = b.generation
+	stats.Revision = b.revision
+	return stats
 }
 
-// AddSpecies registers one species with its population capacity. The
-// identifier must not be empty, the capacity must be positive, the identifier
-// must be unused and the chain must fit MaxSpecies. A new species starts alive
-// with population 0 and population generation 1. An accepted registration
-// advances the revision and the chain generation.
-func (b *EcologyBoard) AddSpecies(speciesID string, capacity int) (SpeciesView, error) {
-	return SpeciesView{}, errNotImplemented
-}
-
-// RemoveSpecies removes one species together with every predation relation it
-// takes part in. An accepted removal advances the revision and the chain
-// generation.
-func (b *EcologyBoard) RemoveSpecies(speciesID string) error {
-	return errNotImplemented
-}
-
-// Species reports one registered species.
 func (b *EcologyBoard) Species(speciesID string) (SpeciesView, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return SpeciesView{}, false
+	species, exists := b.species[speciesID]
+	if !exists {
+		return SpeciesView{}, false
+	}
+	return speciesViewLocked(species), true
 }
 
-// SpeciesList reports every registered species in ascending identifier order.
 func (b *EcologyBoard) SpeciesList() []SpeciesView {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return nil
+	views := make([]SpeciesView, 0, len(b.order))
+	for _, species := range b.order {
+		views = append(views, speciesViewLocked(species))
+	}
+	sort.Slice(views, func(i, j int) bool {
+		return views[i].SpeciesID < views[j].SpeciesID
+	})
+	return views
 }
 
-// Population reports the current population of one species.
 func (b *EcologyBoard) Population(speciesID string) (int, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return 0, false
+	species, exists := b.species[speciesID]
+	if !exists {
+		return 0, false
+	}
+	return species.population, true
 }
 
-// Capacity reports the population capacity of one species.
 func (b *EcologyBoard) Capacity(speciesID string) (int, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return 0, false
+	species, exists := b.species[speciesID]
+	if !exists {
+		return 0, false
+	}
+	return species.capacity, true
 }
 
-// Extinct reports whether one species has lost its last member. A species that
-// was just registered has population 0 but is not extinct.
 func (b *EcologyBoard) Extinct(speciesID string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return false
+	species, exists := b.species[speciesID]
+	return exists && !species.alive
 }
 
-// Breed adds members to one species. The count must be positive, the species
-// must exist and must not be extinct, the expected generation must match the
-// per-species population generation and the new population must not exceed the
-// species capacity. An accepted breeding advances the revision and the
-// per-species generation.
-func (b *EcologyBoard) Breed(speciesID string, count int, expectedGen uint64) (SpeciesView, error) {
-	return SpeciesView{}, errNotImplemented
-}
-
-// Predate transfers members from one prey species to one predator species.
-// The count must be positive, both species must exist and must not be extinct,
-// the predation relation must be registered, the expected generation must
-// match the predator population generation, the prey must hold at least the
-// taken count and the predator must have room under its capacity. An accepted
-// predation advances the revision and the generations of both species.
-func (b *EcologyBoard) Predate(predatorID, preyID string, count int, expectedGen uint64) (PredationReport, error) {
-	return PredationReport{}, errNotImplemented
-}
-
-// Bind registers one predation relation. Both species must exist, must differ
-// and the relation must not already exist. An accepted binding advances the
-// revision and the chain generation.
-func (b *EcologyBoard) Bind(predatorID, preyID string) error {
-	return errNotImplemented
-}
-
-// Unbind removes one predation relation. The relation must exist. An accepted
-// removal advances the revision and the chain generation.
-func (b *EcologyBoard) Unbind(predatorID, preyID string) error {
-	return errNotImplemented
-}
-
-// Relation reports whether one predation relation is registered.
 func (b *EcologyBoard) Relation(predatorID, preyID string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return false
+	return containsSorted(b.diet[predatorID], preyID)
 }
 
-// Diet reports, in ascending identifier order, every prey species one predator
-// may hunt.
 func (b *EcologyBoard) Diet(predatorID string) []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return nil
+	diet := b.diet[predatorID]
+	if len(diet) == 0 {
+		return nil
+	}
+	return append([]string(nil), diet...)
 }
 
-// Predators reports, in ascending identifier order, every predator that may
-// hunt one prey species.
 func (b *EcologyBoard) Predators(preyID string) []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return nil
+	predators := b.predators[preyID]
+	if len(predators) == 0 {
+		return nil
+	}
+	return append([]string(nil), predators...)
 }
 
-// Relations reports every registered predation relation in ascending predator
-// then prey order.
+func (b *EcologyBoard) relationViewsLocked() []RelationView {
+	predatorIDs := make([]string, 0, len(b.diet))
+	for predatorID, diet := range b.diet {
+		if len(diet) > 0 {
+			predatorIDs = append(predatorIDs, predatorID)
+		}
+	}
+	sort.Strings(predatorIDs)
+	relations := make([]RelationView, 0, b.stats.Relations)
+	for _, predatorID := range predatorIDs {
+		for _, preyID := range b.diet[predatorID] {
+			relations = append(relations, RelationView{PredatorID: predatorID, PreyID: preyID})
+		}
+	}
+	return relations
+}
+
 func (b *EcologyBoard) Relations() []RelationView {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return nil
+	return b.relationViewsLocked()
 }
 
-// TotalPopulation reports the sum of every species population.
 func (b *EcologyBoard) TotalPopulation() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return 0
+	return b.stats.Population
 }
 
-// Advance runs one natural round: at most SettleBudget living species are
-// examined, oldest first, and each gains Growth members up to its capacity.
-// The round continues where the previous one stopped and wraps around at the
-// end of the species chain. A round that grows anything advances the revision
-// and the board generation once, and advances the population generation of
-// every settled species.
+func (b *EcologyBoard) AddSpecies(speciesID string, capacity int) (SpeciesView, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if speciesID == "" || capacity <= 0 {
+		b.stats.Rejected++
+		return SpeciesView{}, ErrInvalidArgument
+	}
+	if _, exists := b.species[speciesID]; exists {
+		b.stats.Rejected++
+		return SpeciesView{}, ErrSpeciesExists
+	}
+	if len(b.order) >= b.cfg.MaxSpecies {
+		b.stats.Rejected++
+		return SpeciesView{}, ErrSpeciesLimit
+	}
+
+	b.revision++
+	b.generation++
+	species := &ecoSpecies{
+		id:       speciesID,
+		capacity: capacity,
+		alive:    true,
+		gen:      1,
+		revision: b.revision,
+	}
+	b.species[speciesID] = species
+	b.order = append(b.order, species)
+	b.stats.Species++
+	b.stats.Revision = b.revision
+	b.stats.Generation = b.generation
+	return speciesViewLocked(species), nil
+}
+
+func (b *EcologyBoard) RemoveSpecies(speciesID string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	species, exists := b.species[speciesID]
+	if !exists {
+		b.stats.Rejected++
+		return ErrSpeciesUnknown
+	}
+
+	for _, preyID := range append([]string(nil), b.diet[speciesID]...) {
+		updated, _ := removeSorted(b.predators[preyID], speciesID)
+		b.predators[preyID] = updated
+		if len(updated) == 0 {
+			delete(b.predators, preyID)
+		}
+		b.stats.Relations--
+	}
+	delete(b.diet, speciesID)
+
+	for _, predatorID := range append([]string(nil), b.predators[speciesID]...) {
+		updated, _ := removeSorted(b.diet[predatorID], speciesID)
+		b.diet[predatorID] = updated
+		if len(updated) == 0 {
+			delete(b.diet, predatorID)
+		}
+		b.stats.Relations--
+	}
+	delete(b.predators, speciesID)
+	delete(b.species, speciesID)
+
+	removedIndex := -1
+	for index, candidate := range b.order {
+		if candidate.id == speciesID {
+			removedIndex = index
+			break
+		}
+	}
+	if removedIndex >= 0 {
+		copy(b.order[removedIndex:], b.order[removedIndex+1:])
+		b.order[len(b.order)-1] = nil
+		b.order = b.order[:len(b.order)-1]
+		if b.cursor > removedIndex {
+			b.cursor--
+		} else if b.cursor == removedIndex && removedIndex == len(b.order) {
+			b.cursor = 0
+		}
+	}
+	if len(b.order) == 0 || b.cursor >= len(b.order) {
+		b.cursor = 0
+	}
+
+	if !species.alive {
+		b.stats.Extinct--
+	}
+	b.stats.Population -= species.population
+	b.stats.Species--
+	b.revision++
+	b.generation++
+	b.stats.Revision = b.revision
+	b.stats.Generation = b.generation
+	return nil
+}
+
+func (b *EcologyBoard) Breed(speciesID string, count int, expectedGen uint64) (SpeciesView, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if speciesID == "" || count <= 0 {
+		b.stats.Rejected++
+		return SpeciesView{}, ErrInvalidArgument
+	}
+	species, exists := b.species[speciesID]
+	if !exists {
+		b.stats.Rejected++
+		return SpeciesView{}, ErrSpeciesUnknown
+	}
+	if !species.alive {
+		b.stats.Rejected++
+		return SpeciesView{}, ErrSpeciesExtinct
+	}
+	if expectedGen != species.gen {
+		b.stats.Rejected++
+		return SpeciesView{}, ErrStaleGeneration
+	}
+	if count > species.capacity-species.population {
+		b.stats.Rejected++
+		return SpeciesView{}, ErrCapacityFull
+	}
+
+	species.population += count
+	species.gen++
+	b.revision++
+	species.revision = b.revision
+	b.stats.Population += count
+	b.stats.Births += int64(count)
+	b.stats.Revision = b.revision
+	return speciesViewLocked(species), nil
+}
+
+func (b *EcologyBoard) Predate(predatorID, preyID string, count int, expectedGen uint64) (PredationReport, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if count <= 0 {
+		b.stats.Rejected++
+		return PredationReport{}, ErrInvalidArgument
+	}
+	predator, predatorExists := b.species[predatorID]
+	prey, preyExists := b.species[preyID]
+	if !predatorExists || !preyExists {
+		b.stats.Rejected++
+		return PredationReport{}, ErrSpeciesUnknown
+	}
+	if !predator.alive || !prey.alive {
+		b.stats.Rejected++
+		return PredationReport{}, ErrSpeciesExtinct
+	}
+	if !containsSorted(b.diet[predatorID], preyID) {
+		b.stats.Rejected++
+		return PredationReport{}, ErrNoRelation
+	}
+	if expectedGen != predator.gen {
+		b.stats.Rejected++
+		return PredationReport{}, ErrStaleGeneration
+	}
+	if count > prey.population {
+		b.stats.Rejected++
+		return PredationReport{}, ErrPreyShort
+	}
+	if count > predator.capacity-predator.population {
+		b.stats.Rejected++
+		return PredationReport{}, ErrCapacityFull
+	}
+
+	prey.population -= count
+	predator.population += count
+	if prey.population == 0 {
+		prey.alive = false
+		b.stats.Extinct++
+	}
+	prey.gen++
+	predator.gen++
+	b.revision++
+	prey.revision = b.revision
+	predator.revision = b.revision
+	b.stats.Predations += int64(count)
+	b.stats.Revision = b.revision
+
+	return PredationReport{
+		PredatorID:         predatorID,
+		PreyID:             preyID,
+		Taken:              count,
+		PredatorPopulation: predator.population,
+		PreyPopulation:     prey.population,
+		PredatorGeneration: predator.gen,
+		PreyGeneration:     prey.gen,
+		Revision:           b.revision,
+	}, nil
+}
+
+func (b *EcologyBoard) Bind(predatorID, preyID string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	predator, predatorExists := b.species[predatorID]
+	prey, preyExists := b.species[preyID]
+	if !predatorExists || !preyExists {
+		b.stats.Rejected++
+		return ErrSpeciesUnknown
+	}
+	if predatorID == preyID {
+		b.stats.Rejected++
+		return ErrSelfPredation
+	}
+	if containsSorted(b.diet[predatorID], preyID) {
+		b.stats.Rejected++
+		return ErrRelationExists
+	}
+
+	b.diet[predatorID] = insertSorted(b.diet[predatorID], preyID)
+	b.predators[preyID] = insertSorted(b.predators[preyID], predatorID)
+	b.stats.Relations++
+	b.revision++
+	b.generation++
+	predator.revision = b.revision
+	prey.revision = b.revision
+	b.stats.Revision = b.revision
+	b.stats.Generation = b.generation
+	return nil
+}
+
+func (b *EcologyBoard) Unbind(predatorID, preyID string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	predator, predatorExists := b.species[predatorID]
+	prey, preyExists := b.species[preyID]
+	if !predatorExists || !preyExists {
+		b.stats.Rejected++
+		return ErrSpeciesUnknown
+	}
+	diet, relationExists := removeSorted(b.diet[predatorID], preyID)
+	if !relationExists {
+		b.stats.Rejected++
+		return ErrNoRelation
+	}
+	b.diet[predatorID] = diet
+	if len(diet) == 0 {
+		delete(b.diet, predatorID)
+	}
+	predators, _ := removeSorted(b.predators[preyID], predatorID)
+	b.predators[preyID] = predators
+	if len(predators) == 0 {
+		delete(b.predators, preyID)
+	}
+
+	b.stats.Relations--
+	b.revision++
+	b.generation++
+	predator.revision = b.revision
+	prey.revision = b.revision
+	b.stats.Revision = b.revision
+	b.stats.Generation = b.generation
+	return nil
+}
+
+func (b *EcologyBoard) settleSpeciesLocked(species *ecoSpecies) (bool, int) {
+	if !species.alive {
+		return false, 0
+	}
+	growth := b.cfg.Growth
+	if room := species.capacity - species.population; growth > room {
+		growth = room
+	}
+	if growth <= 0 {
+		return false, 0
+	}
+	species.population += growth
+	species.gen++
+	return true, growth
+}
+
 func (b *EcologyBoard) Advance() (AdvanceReport, error) {
-	return AdvanceReport{}, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	budget := b.cfg.SettleBudget
+	report := AdvanceReport{
+		BudgetLeft: budget,
+		Cursor:     b.cursor,
+		Generation: b.generation,
+		Revision:   b.revision,
+	}
+	n := len(b.order)
+	if n == 0 || budget <= 0 {
+		if budget < 0 {
+			report.BudgetLeft = 0
+		}
+		return report, nil
+	}
+	if b.cursor < 0 || b.cursor >= n {
+		b.cursor = 0
+		report.Cursor = 0
+	}
+
+	examined := 0
+	grown := 0
+	births := 0
+	advanced := false
+
+	settle := func(species *ecoSpecies) {
+		didGrow, added := b.settleSpeciesLocked(species)
+		if !didGrow {
+			return
+		}
+		if !advanced {
+			b.revision++
+			b.generation++
+			advanced = true
+		}
+		species.revision = b.revision
+		grown++
+		births += added
+		b.stats.Population += added
+		b.stats.Births += int64(added)
+	}
+
+	if n <= 2*budget {
+		for examined < budget && examined < n {
+			index := (b.cursor + examined) % n
+			examined++
+			settle(b.order[index])
+		}
+		b.cursor = (b.cursor + examined) % n
+	} else {
+		end := b.cursor + budget
+		if end > n {
+			end = n
+		}
+		for index := b.cursor; index < end; index++ {
+			examined++
+			settle(b.order[index])
+		}
+		b.cursor = end
+		if b.cursor >= n {
+			b.cursor = 0
+		}
+	}
+
+	if advanced {
+		b.stats.Revision = b.revision
+		b.stats.Generation = b.generation
+	}
+	report.Examined = examined
+	report.Grown = grown
+	report.Births = births
+	report.BudgetLeft = budget - examined
+	report.Cursor = b.cursor
+	report.Generation = b.generation
+	report.Revision = b.revision
+	return report, nil
 }
 
-// Validate checks that every species, population, capacity, generation,
-// predation edge and counter agrees with the tracked records.
 func (b *EcologyBoard) Validate() error {
-	return errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.validateLocked()
 }
 
-// Snapshot exports the board as opaque bytes. The payload carries the species
-// chain with populations, capacities and per-species generations, the
-// predation matrix, the natural round cursor and the counters, but not the
-// bounds.
+func (b *EcologyBoard) validateLocked() error {
+	if b.generation < 1 || b.revision < 0 {
+		return fmt.Errorf("%w: invalid board generation or revision", ErrInvariant)
+	}
+	if b.stats.Generation != b.generation || b.stats.Revision != b.revision {
+		return fmt.Errorf("%w: board counters are out of sync", ErrInvariant)
+	}
+	if len(b.order) != len(b.species) {
+		return fmt.Errorf("%w: chain and species map differ", ErrInvariant)
+	}
+
+	population := 0
+	extinct := 0
+	seen := make(map[string]struct{}, len(b.species))
+	for _, species := range b.order {
+		if species == nil {
+			return fmt.Errorf("%w: nil species in chain", ErrInvariant)
+		}
+		record, ok := b.species[species.id]
+		if !ok || record != species {
+			return fmt.Errorf("%w: species %q is not the map record", ErrInvariant, species.id)
+		}
+		if _, duplicate := seen[species.id]; duplicate {
+			return fmt.Errorf("%w: duplicate chain species %q", ErrInvariant, species.id)
+		}
+		seen[species.id] = struct{}{}
+		if species.capacity <= 0 || species.population < 0 || species.population > species.capacity {
+			return fmt.Errorf("%w: species %q has invalid population bounds", ErrInvariant, species.id)
+		}
+		if species.gen == 0 || species.revision > b.revision {
+			return fmt.Errorf("%w: species %q has invalid generation", ErrInvariant, species.id)
+		}
+		if species.population > 0 && !species.alive {
+			return fmt.Errorf("%w: species %q is extinct with population", ErrInvariant, species.id)
+		}
+		if !species.alive {
+			extinct++
+		}
+		population += species.population
+	}
+	if len(seen) != len(b.species) {
+		return fmt.Errorf("%w: species map has an untracked record", ErrInvariant)
+	}
+	if b.stats.Species != len(b.species) || b.stats.Extinct != extinct || b.stats.Population != population {
+		return fmt.Errorf("%w: species counters disagree", ErrInvariant)
+	}
+	if b.stats.Births < 0 || b.stats.Predations < 0 || b.stats.Rejected < 0 {
+		return fmt.Errorf("%w: negative activity counter", ErrInvariant)
+	}
+
+	if len(b.order) == 0 {
+		if b.cursor != 0 {
+			return fmt.Errorf("%w: cursor is nonzero on an empty chain", ErrInvariant)
+		}
+	} else if b.cursor < 0 || b.cursor >= len(b.order) {
+		return fmt.Errorf("%w: cursor %d is outside chain length %d", ErrInvariant, b.cursor, len(b.order))
+	}
+
+	dietEdges := 0
+	for predatorID, diet := range b.diet {
+		predator, ok := b.species[predatorID]
+		if !ok || predator.id != predatorID {
+			return fmt.Errorf("%w: diet index has unknown predator %q", ErrInvariant, predatorID)
+		}
+		if !sort.StringsAreSorted(diet) || hasDuplicateSorted(diet) {
+			return fmt.Errorf("%w: diet for %q is not sorted or unique", ErrInvariant, predatorID)
+		}
+		for _, preyID := range diet {
+			prey, ok := b.species[preyID]
+			if !ok || prey.id != preyID || predatorID == preyID {
+				return fmt.Errorf("%w: diet edge %q -> %q is invalid", ErrInvariant, predatorID, preyID)
+			}
+			if !containsSorted(b.predators[preyID], predatorID) {
+				return fmt.Errorf("%w: reverse index missing %q -> %q", ErrInvariant, predatorID, preyID)
+			}
+			dietEdges++
+		}
+	}
+	predatorEdges := 0
+	for preyID, predators := range b.predators {
+		prey, ok := b.species[preyID]
+		if !ok || prey.id != preyID {
+			return fmt.Errorf("%w: predator index has unknown prey %q", ErrInvariant, preyID)
+		}
+		if !sort.StringsAreSorted(predators) || hasDuplicateSorted(predators) {
+			return fmt.Errorf("%w: predators for %q are not sorted or unique", ErrInvariant, preyID)
+		}
+		for _, predatorID := range predators {
+			if !containsSorted(b.diet[predatorID], preyID) {
+				return fmt.Errorf("%w: forward index missing %q -> %q", ErrInvariant, predatorID, preyID)
+			}
+			predatorEdges++
+		}
+	}
+	if dietEdges != predatorEdges || dietEdges != b.stats.Relations {
+		return fmt.Errorf("%w: relation indexes or counter disagree", ErrInvariant)
+	}
+	return nil
+}
+
+type snapshotWriter struct {
+	buf []byte
+}
+
+func (w *snapshotWriter) writeBytes(value []byte) {
+	w.buf = append(w.buf, value...)
+}
+
+func (w *snapshotWriter) writeUint64(value uint64) {
+	var encoded [8]byte
+	binary.LittleEndian.PutUint64(encoded[:], value)
+	w.buf = append(w.buf, encoded[:]...)
+}
+
+func (w *snapshotWriter) writeInt64(value int64) {
+	w.writeUint64(uint64(value))
+}
+
+func (w *snapshotWriter) writeString(value string) {
+	w.writeUint64(uint64(len(value)))
+	w.buf = append(w.buf, value...)
+}
+
+type snapshotReader struct {
+	data []byte
+	pos  int
+}
+
+func (r *snapshotReader) readBytes(count int) ([]byte, error) {
+	if count < 0 || r.pos+count > len(r.data) {
+		return nil, ErrBadSnapshot
+	}
+	value := r.data[r.pos : r.pos+count]
+	r.pos += count
+	return value, nil
+}
+
+func (r *snapshotReader) readUint64() (uint64, error) {
+	encoded, err := r.readBytes(8)
+	if err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint64(encoded), nil
+}
+
+func (r *snapshotReader) readInt64() (int64, error) {
+	value, err := r.readUint64()
+	return int64(value), err
+}
+
+func (r *snapshotReader) readString() (string, error) {
+	length, err := r.readUint64()
+	if err != nil {
+		return "", err
+	}
+	if length > uint64(len(r.data)-r.pos) {
+		return "", ErrBadSnapshot
+	}
+	value, err := r.readBytes(int(length))
+	if err != nil {
+		return "", err
+	}
+	return string(value), nil
+}
+
+func readSnapshotCounter(reader *snapshotReader) (int, error) {
+	value, err := reader.readInt64()
+	if err != nil {
+		return 0, fmt.Errorf("%w: truncated counter", ErrBadSnapshot)
+	}
+	if value < 0 {
+		return 0, fmt.Errorf("%w: negative counter", ErrBadSnapshot)
+	}
+	return int(value), nil
+}
+
+type snapshotSpecies struct {
+	id         string
+	population int64
+	capacity   int64
+	alive      bool
+	generation uint64
+	revision   uint64
+}
+
+type snapshotRelation struct {
+	predator string
+	prey     string
+}
+
+type snapshotState struct {
+	generation uint64
+	revision   uint64
+	cursor     int64
+	stats      EcoStats
+	species    []snapshotSpecies
+	relations  []snapshotRelation
+}
+
 func (b *EcologyBoard) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	writer := snapshotWriter{buf: make([]byte, 0, 4096)}
+	writer.writeBytes([]byte(snapshotMagic))
+	writer.writeUint64(b.generation)
+	writer.writeUint64(b.revision)
+	writer.writeInt64(int64(b.cursor))
+	writer.writeInt64(int64(b.stats.Species))
+	writer.writeInt64(int64(b.stats.Extinct))
+	writer.writeInt64(int64(b.stats.Relations))
+	writer.writeInt64(int64(b.stats.Population))
+	writer.writeInt64(b.stats.Births)
+	writer.writeInt64(b.stats.Predations)
+	writer.writeInt64(b.stats.Rejected)
+	writer.writeUint64(b.stats.Generation)
+	writer.writeUint64(b.stats.Revision)
+
+	writer.writeUint64(uint64(len(b.order)))
+	for _, species := range b.order {
+		writer.writeString(species.id)
+		writer.writeInt64(int64(species.population))
+		writer.writeInt64(int64(species.capacity))
+		if species.alive {
+			writer.buf = append(writer.buf, 1)
+		} else {
+			writer.buf = append(writer.buf, 0)
+		}
+		writer.writeUint64(species.gen)
+		writer.writeUint64(species.revision)
+	}
+
+	relations := b.relationViewsLocked()
+	writer.writeUint64(uint64(len(relations)))
+	for _, relation := range relations {
+		writer.writeString(relation.PredatorID)
+		writer.writeString(relation.PreyID)
+	}
+	return writer.buf, nil
 }
 
-// Restore replaces the whole board state with one snapshot atomically. The
-// payload is validated against the bounds the live instance was built with: a
-// payload with more species than MaxSpecies or a population above a capacity
-// is rejected with ErrSnapshotBounds, so a narrowed configuration cannot be
-// widened by an older snapshot. A malformed payload is rejected with
-// ErrBadSnapshot and leaves the current state untouched.
+func decodeSnapshot(data []byte) (*snapshotState, error) {
+	reader := snapshotReader{data: data}
+	magic, err := reader.readBytes(len(snapshotMagic))
+	if err != nil || string(magic) != snapshotMagic {
+		return nil, fmt.Errorf("%w: unrecognized snapshot", ErrBadSnapshot)
+	}
+
+	state := &snapshotState{}
+	if state.generation, err = reader.readUint64(); err != nil {
+		return nil, fmt.Errorf("%w: truncated generation", ErrBadSnapshot)
+	}
+	if state.revision, err = reader.readUint64(); err != nil {
+		return nil, fmt.Errorf("%w: truncated revision", ErrBadSnapshot)
+	}
+	if state.cursor, err = reader.readInt64(); err != nil {
+		return nil, fmt.Errorf("%w: truncated cursor", ErrBadSnapshot)
+	}
+	if state.stats.Species, err = readSnapshotCounter(&reader); err != nil {
+		return nil, err
+	}
+	if state.stats.Extinct, err = readSnapshotCounter(&reader); err != nil {
+		return nil, err
+	}
+	if state.stats.Relations, err = readSnapshotCounter(&reader); err != nil {
+		return nil, err
+	}
+	if state.stats.Population, err = readSnapshotCounter(&reader); err != nil {
+		return nil, err
+	}
+	if state.stats.Births, err = reader.readInt64(); err != nil {
+		return nil, fmt.Errorf("%w: truncated births", ErrBadSnapshot)
+	}
+	if state.stats.Predations, err = reader.readInt64(); err != nil {
+		return nil, fmt.Errorf("%w: truncated predations", ErrBadSnapshot)
+	}
+	if state.stats.Rejected, err = reader.readInt64(); err != nil {
+		return nil, fmt.Errorf("%w: truncated rejected", ErrBadSnapshot)
+	}
+	if state.stats.Generation, err = reader.readUint64(); err != nil {
+		return nil, fmt.Errorf("%w: truncated stats generation", ErrBadSnapshot)
+	}
+	if state.stats.Revision, err = reader.readUint64(); err != nil {
+		return nil, fmt.Errorf("%w: truncated stats revision", ErrBadSnapshot)
+	}
+
+	speciesCount, err := reader.readUint64()
+	if err != nil {
+		return nil, fmt.Errorf("%w: truncated species count", ErrBadSnapshot)
+	}
+	if speciesCount > uint64(len(data)) {
+		return nil, fmt.Errorf("%w: species count is out of range", ErrBadSnapshot)
+	}
+	state.species = make([]snapshotSpecies, 0, speciesCount)
+	for index := uint64(0); index < speciesCount; index++ {
+		record := snapshotSpecies{}
+		if record.id, err = reader.readString(); err != nil {
+			return nil, fmt.Errorf("%w: truncated species id", ErrBadSnapshot)
+		}
+		if record.population, err = reader.readInt64(); err != nil {
+			return nil, fmt.Errorf("%w: truncated population", ErrBadSnapshot)
+		}
+		if record.capacity, err = reader.readInt64(); err != nil {
+			return nil, fmt.Errorf("%w: truncated capacity", ErrBadSnapshot)
+		}
+		alive, err := reader.readBytes(1)
+		if err != nil {
+			return nil, fmt.Errorf("%w: truncated alive flag", ErrBadSnapshot)
+		}
+		record.alive = alive[0] == 1
+		if record.generation, err = reader.readUint64(); err != nil {
+			return nil, fmt.Errorf("%w: truncated species generation", ErrBadSnapshot)
+		}
+		if record.revision, err = reader.readUint64(); err != nil {
+			return nil, fmt.Errorf("%w: truncated species revision", ErrBadSnapshot)
+		}
+		state.species = append(state.species, record)
+	}
+
+	relationCount, err := reader.readUint64()
+	if err != nil {
+		return nil, fmt.Errorf("%w: truncated relation count", ErrBadSnapshot)
+	}
+	if relationCount > uint64(len(data)) {
+		return nil, fmt.Errorf("%w: relation count is out of range", ErrBadSnapshot)
+	}
+	state.relations = make([]snapshotRelation, 0, relationCount)
+	for index := uint64(0); index < relationCount; index++ {
+		relation := snapshotRelation{}
+		if relation.predator, err = reader.readString(); err != nil {
+			return nil, fmt.Errorf("%w: truncated predator id", ErrBadSnapshot)
+		}
+		if relation.prey, err = reader.readString(); err != nil {
+			return nil, fmt.Errorf("%w: truncated prey id", ErrBadSnapshot)
+		}
+		state.relations = append(state.relations, relation)
+	}
+	if reader.pos != len(data) {
+		return nil, fmt.Errorf("%w: trailing snapshot bytes", ErrBadSnapshot)
+	}
+	return state, nil
+}
+
+func validateSnapshotState(state *snapshotState) error {
+	if state.generation < 1 || state.revision < 0 {
+		return fmt.Errorf("%w: invalid snapshot generation", ErrBadSnapshot)
+	}
+	if state.stats.Generation != state.generation || state.stats.Revision != state.revision {
+		return fmt.Errorf("%w: snapshot counters are out of sync", ErrBadSnapshot)
+	}
+	if state.cursor < 0 || (len(state.species) > 0 && state.cursor >= int64(len(state.species))) {
+		return fmt.Errorf("%w: invalid snapshot cursor", ErrBadSnapshot)
+	}
+	if state.stats.Species != len(state.species) || state.stats.Relations != len(state.relations) {
+		return fmt.Errorf("%w: snapshot counts disagree", ErrBadSnapshot)
+	}
+
+	ids := make(map[string]struct{}, len(state.species))
+	population := int64(0)
+	extinct := 0
+	for _, species := range state.species {
+		if species.id == "" {
+			return fmt.Errorf("%w: empty species id", ErrBadSnapshot)
+		}
+		if _, exists := ids[species.id]; exists {
+			return fmt.Errorf("%w: duplicate species %q", ErrBadSnapshot, species.id)
+		}
+		ids[species.id] = struct{}{}
+		if species.capacity <= 0 {
+			return fmt.Errorf("%w: species %q has invalid capacity", ErrBadSnapshot, species.id)
+		}
+		if species.population < 0 {
+			return fmt.Errorf("%w: species %q has negative population", ErrBadSnapshot, species.id)
+		}
+		if species.population > species.capacity {
+			return fmt.Errorf("%w: species %q population exceeds capacity", ErrSnapshotBounds, species.id)
+		}
+		if species.generation == 0 || species.revision > state.revision {
+			return fmt.Errorf("%w: species %q has invalid generation", ErrBadSnapshot, species.id)
+		}
+		if species.population > 0 && !species.alive {
+			return fmt.Errorf("%w: extinct species %q has population", ErrBadSnapshot, species.id)
+		}
+		if !species.alive {
+			extinct++
+		}
+		population += species.population
+	}
+	if state.stats.Extinct != extinct || state.stats.Population != int(population) {
+		return fmt.Errorf("%w: snapshot population counters disagree", ErrBadSnapshot)
+	}
+	if state.stats.Births < 0 || state.stats.Predations < 0 || state.stats.Rejected < 0 {
+		return fmt.Errorf("%w: negative activity counter", ErrBadSnapshot)
+	}
+
+	edges := make(map[RelationView]struct{}, len(state.relations))
+	for _, relation := range state.relations {
+		if relation.predator == "" || relation.prey == "" {
+			return fmt.Errorf("%w: empty relation endpoint", ErrBadSnapshot)
+		}
+		if relation.predator == relation.prey {
+			return fmt.Errorf("%w: self relation in snapshot", ErrBadSnapshot)
+		}
+		if _, ok := ids[relation.predator]; !ok {
+			return fmt.Errorf("%w: relation references unknown predator %q", ErrBadSnapshot, relation.predator)
+		}
+		if _, ok := ids[relation.prey]; !ok {
+			return fmt.Errorf("%w: relation references unknown prey %q", ErrBadSnapshot, relation.prey)
+		}
+		key := RelationView{PredatorID: relation.predator, PreyID: relation.prey}
+		if _, duplicate := edges[key]; duplicate {
+			return fmt.Errorf("%w: duplicate relation %q -> %q", ErrBadSnapshot, relation.predator, relation.prey)
+		}
+		edges[key] = struct{}{}
+	}
+	return nil
+}
+
+func buildSnapshotBoard(state *snapshotState, cfg EcoConfig) *EcologyBoard {
+	board := NewEcologyBoard(cfg)
+	board.generation = state.generation
+	board.revision = state.revision
+	board.cursor = int(state.cursor)
+	board.stats = state.stats
+	board.stats.Generation = state.generation
+	board.stats.Revision = state.revision
+
+	for _, record := range state.species {
+		species := &ecoSpecies{
+			id:         record.id,
+			population: int(record.population),
+			capacity:   int(record.capacity),
+			alive:      record.alive,
+			gen:        record.generation,
+			revision:   record.revision,
+		}
+		board.species[record.id] = species
+		board.order = append(board.order, species)
+	}
+	for _, relation := range state.relations {
+		board.diet[relation.predator] = insertSorted(board.diet[relation.predator], relation.prey)
+		board.predators[relation.prey] = insertSorted(board.predators[relation.prey], relation.predator)
+	}
+	return board
+}
+
 func (b *EcologyBoard) Restore(data []byte) error {
-	return errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	state, err := decodeSnapshot(data)
+	if err != nil {
+		return err
+	}
+	if err := validateSnapshotState(state); err != nil {
+		return err
+	}
+	if len(state.species) > b.cfg.MaxSpecies {
+		return fmt.Errorf("%w: snapshot has %d species but current MaxSpecies is %d",
+			ErrSnapshotBounds, len(state.species), b.cfg.MaxSpecies)
+	}
+
+	candidate := buildSnapshotBoard(state, b.cfg)
+	if err := candidate.Validate(); err != nil {
+		return fmt.Errorf("%w: %v", ErrBadSnapshot, err)
+	}
+
+	b.cfg = candidate.cfg
+	b.generation = candidate.generation
+	b.revision = candidate.revision
+	b.species = candidate.species
+	b.diet = candidate.diet
+	b.predators = candidate.predators
+	b.order = candidate.order
+	b.cursor = candidate.cursor
+	b.stats = candidate.stats
+	return nil
 }
