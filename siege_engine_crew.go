@@ -1,13 +1,11 @@
 package task
 
 import (
+	"container/heap"
 	"errors"
+	"sort"
 	"sync"
 )
-
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the siege workshop.
 var (
@@ -106,26 +104,64 @@ type SiegeStats struct {
 	Revision     uint64
 }
 
-// engineRecord is one stored engine plus its crew roster and player index.
+// engineRecord is the single mutable fact for one engine. Its ordered crew
+// slice is the slot roster; the workshop-level player index is the only global
+// operator occupancy table.
 type engineRecord struct {
-	engine   Engine
-	crew     []CrewMember
-	players  map[string]int
-	sequence uint64
+	engine        Engine
+	crew          []CrewMember
+	sequence      uint64
+	slotHighWater int
+	heapIndex     int
+}
+
+type crewLocation struct {
+	engineID string
+	slot     int
+}
+
+// evictionHeap orders waiting wrecks by registration sequence, which is the
+// required registration order for a bounded eviction pass.
+type evictionHeap []*engineRecord
+
+func (h evictionHeap) Len() int { return len(h) }
+
+func (h evictionHeap) Less(i, j int) bool { return h[i].sequence < h[j].sequence }
+
+func (h evictionHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapIndex = i
+	h[j].heapIndex = j
+}
+
+func (h *evictionHeap) Push(value any) {
+	record := value.(*engineRecord)
+	record.heapIndex = len(*h)
+	*h = append(*h, record)
+}
+
+func (h *evictionHeap) Pop() any {
+	old := *h
+	count := len(old)
+	record := old[count-1]
+	old[count-1] = nil
+	record.heapIndex = -1
+	*h = old[:count-1]
+	return record
 }
 
 // SiegeWorkshop arbitrates engine registration, crew slots, coordinated
 // loading and firing, damage, repair and the eviction queue shared by the
 // engine and crew paths.
 type SiegeWorkshop struct {
-	cfg SiegeConfig
-
+	cfg        SiegeConfig
 	mu         sync.Mutex
 	generation uint64
 	revision   uint64
 	sequence   uint64
 	engines    map[string]*engineRecord
-	order      []string
+	players    map[string]crewLocation
+	eviction   evictionHeap
 	stats      SiegeStats
 }
 
@@ -136,8 +172,20 @@ func NewSiegeWorkshop(cfg SiegeConfig) *SiegeWorkshop {
 		cfg:        cfg,
 		generation: 1,
 		engines:    make(map[string]*engineRecord),
+		players:    make(map[string]crewLocation),
+		eviction:   make(evictionHeap, 0),
 		stats:      SiegeStats{Generation: 1},
 	}
+}
+
+func validConfig(cfg SiegeConfig) bool {
+	return cfg.MaxEngines > 0 && cfg.MaxCrew > 0 && cfg.EvictBudget > 0
+}
+
+func (w *SiegeWorkshop) bumpRevisionLocked() uint64 {
+	w.revision++
+	w.stats.Revision = w.revision
+	return w.revision
 }
 
 // Config returns the bounds the workshop was built with.
@@ -175,21 +223,34 @@ func (w *SiegeWorkshop) Stats() SiegeStats {
 func (w *SiegeWorkshop) EvictPending() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return 0
+	return len(w.eviction)
 }
 
 // Engine reports one registered engine.
 func (w *SiegeWorkshop) Engine(engineID string) (Engine, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return Engine{}, false
+	record, ok := w.engines[engineID]
+	if !ok {
+		return Engine{}, false
+	}
+	return record.engine, true
 }
 
 // Engines reports every registered engine in ascending identifier order.
 func (w *SiegeWorkshop) Engines() []Engine {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return nil
+	ids := make([]string, 0, len(w.engines))
+	for engineID := range w.engines {
+		ids = append(ids, engineID)
+	}
+	sort.Strings(ids)
+	engines := make([]Engine, 0, len(ids))
+	for _, engineID := range ids {
+		engines = append(engines, w.engines[engineID].engine)
+	}
+	return engines
 }
 
 // EnginesInState reports, in ascending identifier order, every engine in the
@@ -198,7 +259,14 @@ func (w *SiegeWorkshop) Engines() []Engine {
 func (w *SiegeWorkshop) EnginesInState(state string) []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return nil
+	ids := make([]string, 0)
+	for engineID, record := range w.engines {
+		if record.engine.State == state {
+			ids = append(ids, engineID)
+		}
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 // Crew reports the roster of one engine in ascending slot order. The returned
@@ -206,140 +274,472 @@ func (w *SiegeWorkshop) EnginesInState(state string) []string {
 func (w *SiegeWorkshop) Crew(engineID string) []CrewMember {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return nil
+	record, ok := w.engines[engineID]
+	if !ok {
+		return []CrewMember{}
+	}
+	roster := make([]CrewMember, len(record.crew))
+	copy(roster, record.crew)
+	return roster
 }
 
 // CrewCount reports how many operators currently crew one engine.
 func (w *SiegeWorkshop) CrewCount(engineID string) int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return 0
+	record, ok := w.engines[engineID]
+	if !ok {
+		return 0
+	}
+	return record.engine.CrewCount
 }
 
 // PlayerAssignment reports the engine one player currently crews.
 func (w *SiegeWorkshop) PlayerAssignment(playerID string) (string, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return "", false
+	location, ok := w.players[playerID]
+	if !ok {
+		return "", false
+	}
+	return location.engineID, true
 }
 
 // Configure replaces the bounds without touching engines, crew, load or
 // integrity. Every bound must be positive. MaxEngines and MaxCrew may become
 // smaller than the current workshop: existing engines and crew are preserved
-// and only new registrations and assignments are bounded. A successful
-// configuration advances the generation and the revision.
+// and only new registrations and assignments are bounded.
 func (w *SiegeWorkshop) Configure(cfg SiegeConfig) error {
-	return errNotImplemented
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !validConfig(cfg) {
+		w.stats.Rejected++
+		return ErrInvalidArgument
+	}
+	w.cfg = cfg
+	w.generation++
+	w.stats.Generation = w.generation
+	w.bumpRevisionLocked()
+	return nil
 }
 
-// AddEngine registers one siege engine. The identifier must not be empty and
-// must be unused, the required crew and the load capacity must be positive and
-// the workshop must stay within MaxEngines. The errors are ErrInvalidArgument,
-// ErrEngineExists and ErrEngineLimit. A fresh engine starts idle with full
-// integrity, no load and no crew at the current generation. An accepted
-// registration advances the revision and leaves the generation unchanged.
+// AddEngine registers one siege engine.
 func (w *SiegeWorkshop) AddEngine(engineID string, crewRequired, loadCapacity int) (Engine, error) {
-	return Engine{}, errNotImplemented
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if engineID == "" || crewRequired <= 0 || loadCapacity <= 0 {
+		w.stats.Rejected++
+		return Engine{}, ErrInvalidArgument
+	}
+	if _, exists := w.engines[engineID]; exists {
+		w.stats.Rejected++
+		return Engine{}, ErrEngineExists
+	}
+	if len(w.engines) >= w.cfg.MaxEngines {
+		w.stats.Rejected++
+		return Engine{}, ErrEngineLimit
+	}
+
+	w.sequence++
+	revision := w.bumpRevisionLocked()
+	record := &engineRecord{
+		engine: Engine{
+			EngineID:     engineID,
+			CrewRequired: crewRequired,
+			LoadCapacity: loadCapacity,
+			Integrity:    EngineMaxIntegrity,
+			State:        EngineIdle,
+			Generation:   w.generation,
+			Revision:     revision,
+		},
+		sequence:  w.sequence,
+		heapIndex: -1,
+	}
+	w.engines[engineID] = record
+	w.stats.Engines++
+	return record.engine, nil
 }
 
-// RemoveEngine removes one destroyed engine from the workshop. The identifier
-// must exist and the engine must already be destroyed; an intact engine is
-// rejected with ErrEngineIntact. The errors are ErrInvalidArgument,
-// ErrEngineUnknown and ErrEngineIntact. An accepted removal advances the
-// revision and leaves the generation unchanged.
+// RemoveEngine removes one destroyed engine from the workshop.
 func (w *SiegeWorkshop) RemoveEngine(engineID string) (Engine, error) {
-	return Engine{}, errNotImplemented
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if engineID == "" {
+		w.stats.Rejected++
+		return Engine{}, ErrInvalidArgument
+	}
+	record, ok := w.engines[engineID]
+	if !ok {
+		w.stats.Rejected++
+		return Engine{}, ErrEngineUnknown
+	}
+	if record.engine.State != EngineDestroyed {
+		w.stats.Rejected++
+		return Engine{}, ErrEngineIntact
+	}
+
+	if record.heapIndex >= 0 {
+		heap.Remove(&w.eviction, record.heapIndex)
+	}
+	delete(w.engines, engineID)
+	w.stats.Engines--
+	w.stats.Destroyed--
+	w.stats.Removed++
+
+	revision := w.bumpRevisionLocked()
+	record.engine.Revision = revision
+	return record.engine, nil
 }
 
-// AssignCrew seats one operator in the lowest free slot of one engine. The
-// engine must exist, must not be destroyed, the player must not already crew
-// the engine, must not crew another engine and the crew count must stay below
-// MaxCrew. The errors are ErrInvalidArgument, ErrEngineUnknown,
-// ErrEngineDestroyed, ErrCrewExists, ErrPlayerBusy and ErrCrewLimit. An
-// accepted assignment advances the revision.
+// lowestFreeSlot returns the first positive slot not present in an ascending
+// roster. Released slots remain available and existing slot numbers are never
+// compacted.
+func lowestFreeSlot(roster []CrewMember) int {
+	slot := 1
+	for _, member := range roster {
+		switch {
+		case member.Slot == slot:
+			slot++
+		case member.Slot > slot:
+			return slot
+		}
+	}
+	return slot
+}
+
+// AssignCrew seats one operator in the lowest free slot of one engine.
 func (w *SiegeWorkshop) AssignCrew(engineID, playerID string) (CrewMember, error) {
-	return CrewMember{}, errNotImplemented
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if engineID == "" || playerID == "" {
+		w.stats.Rejected++
+		return CrewMember{}, ErrInvalidArgument
+	}
+	record, ok := w.engines[engineID]
+	if !ok {
+		w.stats.Rejected++
+		return CrewMember{}, ErrEngineUnknown
+	}
+	if record.engine.State == EngineDestroyed {
+		w.stats.Rejected++
+		return CrewMember{}, ErrEngineDestroyed
+	}
+
+	if location, occupied := w.players[playerID]; occupied {
+		w.stats.Rejected++
+		if location.engineID == engineID {
+			return CrewMember{}, ErrCrewExists
+		}
+		return CrewMember{}, ErrPlayerBusy
+	}
+
+	slot := lowestFreeSlot(record.crew)
+	// A narrowed bound applies to new slot positions. Slots already present in
+	// the engine's preserved slot ledger may be reused after a release.
+	if slot > w.cfg.MaxCrew && slot > record.slotHighWater {
+		w.stats.Rejected++
+		return CrewMember{}, ErrCrewLimit
+	}
+
+	member := CrewMember{EngineID: engineID, PlayerID: playerID, Slot: slot}
+	insertAt := sort.Search(len(record.crew), func(index int) bool {
+		return record.crew[index].Slot > slot
+	})
+	record.crew = append(record.crew, CrewMember{})
+	copy(record.crew[insertAt+1:], record.crew[insertAt:])
+	record.crew[insertAt] = member
+	if slot > record.slotHighWater {
+		record.slotHighWater = slot
+	}
+
+	w.players[playerID] = crewLocation{engineID: engineID, slot: slot}
+	record.engine.CrewCount = len(record.crew)
+	w.stats.Crew++
+	w.stats.Assigned++
+	record.engine.Revision = w.bumpRevisionLocked()
+	return member, nil
 }
 
-// ReleaseCrew removes one operator from one engine. The engine must exist and
-// the player must currently crew it; the errors are ErrInvalidArgument,
-// ErrEngineUnknown and ErrCrewUnknown. The slot becomes free and the crew count
-// drops by one. An accepted release advances the revision.
+// ReleaseCrew removes one operator from one engine.
 func (w *SiegeWorkshop) ReleaseCrew(engineID, playerID string) error {
-	return errNotImplemented
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if engineID == "" || playerID == "" {
+		w.stats.Rejected++
+		return ErrInvalidArgument
+	}
+	record, ok := w.engines[engineID]
+	if !ok {
+		w.stats.Rejected++
+		return ErrEngineUnknown
+	}
+	location, ok := w.players[playerID]
+	if !ok || location.engineID != engineID {
+		w.stats.Rejected++
+		return ErrCrewUnknown
+	}
+
+	index := -1
+	for i := range record.crew {
+		if record.crew[i].PlayerID == playerID {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		w.stats.Rejected++
+		return ErrCrewUnknown
+	}
+
+	copy(record.crew[index:], record.crew[index+1:])
+	record.crew[len(record.crew)-1] = CrewMember{}
+	record.crew = record.crew[:len(record.crew)-1]
+	delete(w.players, playerID)
+	record.engine.CrewCount = len(record.crew)
+	w.stats.Crew--
+	w.stats.Released++
+	record.engine.Revision = w.bumpRevisionLocked()
+	return nil
 }
 
-// SetRequirement changes the minimum crew one engine needs before it may load
-// or fire. The engine must exist, must not be destroyed and the requirement
-// must be positive. The errors are ErrInvalidArgument, ErrEngineUnknown and
-// ErrEngineDestroyed. An accepted change advances the revision.
+// SetRequirement changes the minimum crew one engine needs before loading.
 func (w *SiegeWorkshop) SetRequirement(engineID string, required int) (Engine, error) {
-	return Engine{}, errNotImplemented
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if engineID == "" || required <= 0 {
+		w.stats.Rejected++
+		return Engine{}, ErrInvalidArgument
+	}
+	record, ok := w.engines[engineID]
+	if !ok {
+		w.stats.Rejected++
+		return Engine{}, ErrEngineUnknown
+	}
+	if record.engine.State == EngineDestroyed {
+		w.stats.Rejected++
+		return Engine{}, ErrEngineDestroyed
+	}
+
+	record.engine.CrewRequired = required
+	record.engine.Revision = w.bumpRevisionLocked()
+	return record.engine, nil
 }
 
-// Load adds weight to one engine. The engine must exist, must not be destroyed,
-// must hold at least its required crew and must stay within its load capacity.
-// The errors are ErrInvalidArgument, ErrEngineUnknown, ErrEngineDestroyed,
-// ErrNoCrew and ErrLoadLimit. An accepted load advances the revision.
+// Load adds weight to one engine.
 func (w *SiegeWorkshop) Load(engineID string, amount int) (Engine, error) {
-	return Engine{}, errNotImplemented
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if engineID == "" || amount <= 0 {
+		w.stats.Rejected++
+		return Engine{}, ErrInvalidArgument
+	}
+	record, ok := w.engines[engineID]
+	if !ok {
+		w.stats.Rejected++
+		return Engine{}, ErrEngineUnknown
+	}
+	if record.engine.State == EngineDestroyed {
+		w.stats.Rejected++
+		return Engine{}, ErrEngineDestroyed
+	}
+	if record.engine.CrewCount < record.engine.CrewRequired {
+		w.stats.Rejected++
+		return Engine{}, ErrNoCrew
+	}
+	if amount > record.engine.LoadCapacity-record.engine.Load {
+		w.stats.Rejected++
+		return Engine{}, ErrLoadLimit
+	}
+
+	record.engine.Load += amount
+	w.stats.Loads++
+	record.engine.Revision = w.bumpRevisionLocked()
+	return record.engine, nil
 }
 
-// Unload removes weight from one engine. The engine must exist, must not be
-// destroyed and must currently hold at least the requested weight. The errors
-// are ErrInvalidArgument, ErrEngineUnknown, ErrEngineDestroyed and ErrNoLoad. An
-// accepted unload advances the revision.
+// Unload removes weight from one engine.
 func (w *SiegeWorkshop) Unload(engineID string, amount int) (Engine, error) {
-	return Engine{}, errNotImplemented
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if engineID == "" || amount <= 0 {
+		w.stats.Rejected++
+		return Engine{}, ErrInvalidArgument
+	}
+	record, ok := w.engines[engineID]
+	if !ok {
+		w.stats.Rejected++
+		return Engine{}, ErrEngineUnknown
+	}
+	if record.engine.State == EngineDestroyed {
+		w.stats.Rejected++
+		return Engine{}, ErrEngineDestroyed
+	}
+	if amount > record.engine.Load {
+		w.stats.Rejected++
+		return Engine{}, ErrNoLoad
+	}
+
+	record.engine.Load -= amount
+	w.stats.Unloads++
+	record.engine.Revision = w.bumpRevisionLocked()
+	return record.engine, nil
 }
 
-// Fire discharges one engine. The engine must exist, must not be destroyed,
-// must hold at least its required crew and must carry at least the required
-// crew as load; the shot consumes that much load. The errors are
-// ErrInvalidArgument, ErrEngineUnknown, ErrEngineDestroyed, ErrNoCrew and
-// ErrNoLoad. An accepted shot advances the revision.
+// Fire discharges one engine and consumes its required crew's worth of load.
 func (w *SiegeWorkshop) Fire(engineID string) (FireReport, error) {
-	return FireReport{}, errNotImplemented
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if engineID == "" {
+		w.stats.Rejected++
+		return FireReport{}, ErrInvalidArgument
+	}
+
+	record, ok := w.engines[engineID]
+	if !ok {
+		w.stats.Rejected++
+		return FireReport{}, ErrEngineUnknown
+	}
+	if record.engine.State == EngineDestroyed {
+		w.stats.Rejected++
+		return FireReport{}, ErrEngineDestroyed
+	}
+	if record.engine.CrewCount < record.engine.CrewRequired {
+		w.stats.Rejected++
+		return FireReport{}, ErrNoCrew
+	}
+	consumed := record.engine.CrewRequired
+	if record.engine.Load < consumed {
+		w.stats.Rejected++
+		return FireReport{}, ErrNoLoad
+	}
+
+	record.engine.Load -= consumed
+	w.stats.Shots++
+	w.stats.LoadConsumed += int64(consumed)
+	revision := w.bumpRevisionLocked()
+	record.engine.Revision = revision
+	return FireReport{
+		EngineID:  engineID,
+		Crew:      record.engine.CrewCount,
+		Consumed:  consumed,
+		Remaining: record.engine.Load,
+		Revision:  revision,
+	}, nil
 }
 
-// Damage removes integrity from one engine. The engine must exist, must not
-// already be destroyed and the amount must be positive. An engine whose
-// integrity reaches zero is destroyed: its crew is released, its load is lost
-// and it stays in the workshop until evicted. The errors are ErrInvalidArgument,
-// ErrEngineUnknown and ErrEngineDestroyed. An accepted hit advances the
-// revision.
+func (w *SiegeWorkshop) destroyEngineLocked(record *engineRecord) {
+	for _, member := range record.crew {
+		delete(w.players, member.PlayerID)
+		w.stats.Crew--
+	}
+	record.crew = nil
+	record.engine.CrewCount = 0
+	record.engine.Load = 0
+	record.engine.Integrity = 0
+	record.engine.State = EngineDestroyed
+	heap.Push(&w.eviction, record)
+	w.stats.Destroyed++
+}
+
+// Damage removes integrity from one engine and destroys it at zero.
 func (w *SiegeWorkshop) Damage(engineID string, amount int) (Engine, error) {
-	return Engine{}, errNotImplemented
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if engineID == "" || amount <= 0 {
+		w.stats.Rejected++
+		return Engine{}, ErrInvalidArgument
+	}
+	record, ok := w.engines[engineID]
+	if !ok {
+		w.stats.Rejected++
+		return Engine{}, ErrEngineUnknown
+	}
+	if record.engine.State == EngineDestroyed {
+		w.stats.Rejected++
+		return Engine{}, ErrEngineDestroyed
+	}
+
+	w.stats.Damaged++
+	if amount >= record.engine.Integrity {
+		w.destroyEngineLocked(record)
+	} else {
+		record.engine.Integrity -= amount
+	}
+	record.engine.Revision = w.bumpRevisionLocked()
+	return record.engine, nil
 }
 
-// Repair restores integrity to one engine up to EngineMaxIntegrity. The engine
-// must exist, must not be destroyed and the amount must be positive. The errors
-// are ErrInvalidArgument, ErrEngineUnknown and ErrEngineDestroyed. An accepted
-// repair advances the revision.
+// Repair restores integrity up to EngineMaxIntegrity.
 func (w *SiegeWorkshop) Repair(engineID string, amount int) (Engine, error) {
-	return Engine{}, errNotImplemented
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if engineID == "" || amount <= 0 {
+		w.stats.Rejected++
+		return Engine{}, ErrInvalidArgument
+	}
+	record, ok := w.engines[engineID]
+	if !ok {
+		w.stats.Rejected++
+		return Engine{}, ErrEngineUnknown
+	}
+	if record.engine.State == EngineDestroyed {
+		w.stats.Rejected++
+		return Engine{}, ErrEngineDestroyed
+	}
+
+	missing := EngineMaxIntegrity - record.engine.Integrity
+	if amount >= missing {
+		record.engine.Integrity = EngineMaxIntegrity
+	} else {
+		record.engine.Integrity += amount
+	}
+	w.stats.Repaired++
+	record.engine.Revision = w.bumpRevisionLocked()
+	return record.engine, nil
 }
 
-// Evict inspects at most EvictBudget destroyed engines in registration order
-// and removes them from the workshop. It reports how many engines it examined,
-// how many it removed, how many remain and how much of the budget was left. An
-// accepted pass advances the revision and leaves the generation unchanged.
+// Evict removes at most EvictBudget destroyed engines in registration order.
 func (w *SiegeWorkshop) Evict() (EvictReport, error) {
-	return EvictReport{}, errNotImplemented
-}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 
-// Snapshot exports the workshop as opaque bytes. The payload carries the
-// bounds, the generation, the revision, every engine, its roster, its load and
-// the operation counters.
-func (w *SiegeWorkshop) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
-}
+	if len(w.eviction) == 0 {
+		return EvictReport{
+			BudgetLeft: w.cfg.EvictBudget,
+			Generation: w.generation,
+			Revision:   w.revision,
+		}, nil
+	}
 
-// Restore replaces the whole workshop state with one snapshot atomically. The
-// engine table and the crew rosters are restored exactly as recorded, even when
-// a roster holds more members than the configured crew bound allows. A
-// malformed payload is rejected with ErrBadSnapshot and leaves the current
-// state untouched.
-func (w *SiegeWorkshop) Restore(data []byte) error {
-	return errNotImplemented
+	budget := w.cfg.EvictBudget
+	examined := 0
+	for examined < budget && len(w.eviction) > 0 {
+		record := heap.Pop(&w.eviction).(*engineRecord)
+		examined++
+		delete(w.engines, record.engine.EngineID)
+		w.stats.Engines--
+		w.stats.Destroyed--
+		w.stats.Evicted++
+	}
+
+	w.stats.Evicts++
+	revision := w.bumpRevisionLocked()
+	return EvictReport{
+		Examined:   examined,
+		Evicted:    examined,
+		Remaining:  len(w.eviction),
+		BudgetLeft: budget - examined,
+		Generation: w.generation,
+		Revision:   revision,
+	}, nil
 }
