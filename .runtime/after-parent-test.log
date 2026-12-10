@@ -1,0 +1,61 @@
+=== RUN   TestUid79707TreeComparisonDepth
+    zz_uid79707_tree_check_test.go:47: tree height=40 root size=100000
+    zz_uid79707_tree_check_test.go:59: Rank key comparisons avg=22.61 max=40 maxPlayer=p021849
+    zz_uid79707_tree_check_test.go:63: join[0] player=p000000 damage=1 rank=98438 comparisons=16
+    zz_uid79707_tree_check_test.go:63: join[1] player=p000001 damage=38 rank=40626 comparisons=20
+    zz_uid79707_tree_check_test.go:63: join[10] player=p000010 damage=51 rank=20313 comparisons=17
+    zz_uid79707_tree_check_test.go:63: join[999] player=p000999 damage=36 rank=43767 comparisons=19
+    zz_uid79707_tree_check_test.go:63: join[50000] player=p050000 damage=17 rank=74219 comparisons=22
+    zz_uid79707_tree_check_test.go:63: join[99999] player=p099999 damage=60 rank=7813 comparisons=28
+--- PASS: TestUid79707TreeComparisonDepth (0.08s)
+PASS
+ok  	gsb/batch67-go-game-world-boss-damage-ledger	0.081s
+=== RUN   TestNewBossLedgerReportsEmptyState
+--- PASS: TestNewBossLedgerReportsEmptyState (0.00s)
+=== RUN   TestConfigureReplacesBounds
+--- PASS: TestConfigureReplacesBounds (0.00s)
+=== RUN   TestConfigureRejectsInvalidBounds
+--- PASS: TestConfigureRejectsInvalidBounds (0.00s)
+=== RUN   TestRegisterBossCreatesOpenBoss
+--- PASS: TestRegisterBossCreatesOpenBoss (0.00s)
+=== RUN   TestHitAccumulatesDamage
+--- PASS: TestHitAccumulatesDamage (0.00s)
+=== RUN   TestRankingOrdersParticipants
+--- PASS: TestRankingOrdersParticipants (0.00s)
+=== RUN   TestDefeatAndSettlePlayer
+--- PASS: TestDefeatAndSettlePlayer (0.00s)
+=== RUN   TestSettleBatchPaysEachOnce
+--- PASS: TestSettleBatchPaysEachOnce (0.00s)
+=== RUN   TestRegisterBossRejectsInvalidRequest
+--- PASS: TestRegisterBossRejectsInvalidRequest (0.00s)
+=== RUN   TestHitRejectsInvalidHit
+--- PASS: TestHitRejectsInvalidHit (0.00s)
+=== RUN   TestSettlePlayerRejectsInvalidRequest
+--- PASS: TestSettlePlayerRejectsInvalidRequest (0.00s)
+=== RUN   TestParticipantCapacityIsSharedPerBoss
+--- PASS: TestParticipantCapacityIsSharedPerBoss (0.00s)
+=== RUN   TestSettleStaysWithinBudget
+--- PASS: TestSettleStaysWithinBudget (0.00s)
+=== RUN   TestSnapshotRestoresLedger
+--- PASS: TestSnapshotRestoresLedger (0.00s)
+=== RUN   TestParallelHitsForSeparateBosses
+--- PASS: TestParallelHitsForSeparateBosses (0.00s)
+=== RUN   TestUid79707ConcurrentSamePlayerSettleExactlyOnce
+--- PASS: TestUid79707ConcurrentSamePlayerSettleExactlyOnce (0.00s)
+=== RUN   TestUid79707ConcurrentSamePlayerFirstHitJoinsOnce
+--- PASS: TestUid79707ConcurrentSamePlayerFirstHitJoinsOnce (0.00s)
+=== RUN   TestUid79707BadSnapshotsLeaveStateAndStatsUnchanged
+--- PASS: TestUid79707BadSnapshotsLeaveStateAndStatsUnchanged (0.00s)
+=== RUN   TestUid79707RandomRankingInvariants
+--- PASS: TestUid79707RandomRankingInvariants (0.00s)
+=== RUN   TestUid79707PerformanceRankAndHit100k
+    zz_uid79707_verify_test.go:289: 100k rank ledger: heapAlloc=26MiB sys=46MiB rss=36MiB
+    zz_uid79707_verify_test.go:309: Hit p99=830ns max=330ns
+    zz_uid79707_verify_test.go:325: Rank p99=1.48µs max=720ns
+--- PASS: TestUid79707PerformanceRankAndHit100k (0.07s)
+=== RUN   TestUid79707PerformanceSettle100k
+    zz_uid79707_verify_test.go:377: Settle p99=18.521µs max=4.71µs
+    zz_uid79707_verify_test.go:396: 100k settle ledger: heapAlloc=0MiB sys=87MiB rss=80MiB
+--- PASS: TestUid79707PerformanceSettle100k (0.08s)
+PASS
+ok  	gsb/batch67-go-game-world-boss-damage-ledger/tests	0.158s

@@ -1,0 +1,8 @@
+ok  	gsb/batch67-go-game-world-boss-damage-ledger	1.528s
+--- FAIL: TestUid79707PerformanceSettle100k (0.56s)
+    zz_uid79707_verify_test.go:377: Settle p99=77.202µs max=11.2µs
+    zz_uid79707_verify_test.go:396: 100k settle ledger: heapAlloc=0MiB sys=91MiB rss=254MiB
+    zz_uid79707_verify_test.go:398: RSS 254 MiB exceeds 128 MiB
+FAIL
+FAIL	gsb/batch67-go-game-world-boss-damage-ledger/tests	1.076s
+FAIL

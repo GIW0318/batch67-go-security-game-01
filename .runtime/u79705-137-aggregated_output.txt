@@ -1,0 +1,4 @@
+# gsb/batch67-go-game-battle-pass-tier-ledger_test [gsb/batch67-go-game-battle-pass-tier-ledger.test]
+./perf_tmp_test.go:39:18: undefined: impl.TrackFrom
+FAIL	gsb/batch67-go-game-battle-pass-tier-ledger [build failed]
+FAIL

@@ -1,0 +1,12 @@
+=== RUN   TestUid79707TreeComparisonDepth
+    zz_uid79707_tree_check_test.go:47: tree height=40 root size=100000
+    zz_uid79707_tree_check_test.go:59: Rank key comparisons avg=22.61 max=40 maxPlayer=p021849
+    zz_uid79707_tree_check_test.go:63: join[0] player=p000000 damage=1 rank=98438 comparisons=16
+    zz_uid79707_tree_check_test.go:63: join[1] player=p000001 damage=38 rank=40626 comparisons=20
+    zz_uid79707_tree_check_test.go:63: join[10] player=p000010 damage=51 rank=20313 comparisons=17
+    zz_uid79707_tree_check_test.go:63: join[999] player=p000999 damage=36 rank=43767 comparisons=19
+    zz_uid79707_tree_check_test.go:63: join[50000] player=p050000 damage=17 rank=74219 comparisons=22
+    zz_uid79707_tree_check_test.go:63: join[99999] player=p099999 damage=60 rank=7813 comparisons=28
+--- PASS: TestUid79707TreeComparisonDepth (0.07s)
+PASS
+ok  	gsb/batch67-go-game-world-boss-damage-ledger	0.072s

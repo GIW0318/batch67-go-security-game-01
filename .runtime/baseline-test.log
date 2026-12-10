@@ -1,0 +1,34 @@
+?   	gsb/batch67-go-game-world-boss-damage-ledger	[no test files]
+--- FAIL: TestNewBossLedgerReportsEmptyState (0.00s)
+    test_world_boss_damage_ledger_test.go:108: RegisterBoss(boss-1, 100, 10): not implemented
+--- FAIL: TestConfigureReplacesBounds (0.00s)
+    test_world_boss_damage_ledger_test.go:128: Configure: not implemented
+--- FAIL: TestConfigureRejectsInvalidBounds (0.00s)
+    test_world_boss_damage_ledger_test.go:179: Configure(invalid 0) = not implemented, want ErrInvalidArgument
+--- FAIL: TestRegisterBossCreatesOpenBoss (0.00s)
+    test_world_boss_damage_ledger_test.go:195: RegisterBoss(boss-1, 100, 10): not implemented
+--- FAIL: TestHitAccumulatesDamage (0.00s)
+    test_world_boss_damage_ledger_test.go:241: RegisterBoss(boss-1, 100, 10): not implemented
+--- FAIL: TestRankingOrdersParticipants (0.00s)
+    test_world_boss_damage_ledger_test.go:291: RegisterBoss(boss-1, 1000, 1): not implemented
+--- FAIL: TestDefeatAndSettlePlayer (0.00s)
+    test_world_boss_damage_ledger_test.go:342: RegisterBoss(boss-1, 100, 10): not implemented
+--- FAIL: TestSettleBatchPaysEachOnce (0.00s)
+    test_world_boss_damage_ledger_test.go:380: RegisterBoss(boss-1, 150, 5): not implemented
+--- FAIL: TestRegisterBossRejectsInvalidRequest (0.00s)
+    test_world_boss_damage_ledger_test.go:441: RegisterBoss(invalid 0) = not implemented, want ErrInvalidArgument
+--- FAIL: TestHitRejectsInvalidHit (0.00s)
+    test_world_boss_damage_ledger_test.go:464: RegisterBoss(boss-1, 20, 1): not implemented
+--- FAIL: TestSettlePlayerRejectsInvalidRequest (0.00s)
+    test_world_boss_damage_ledger_test.go:507: SettlePlayer with an empty boss = not implemented, want ErrInvalidArgument
+--- FAIL: TestParticipantCapacityIsSharedPerBoss (0.00s)
+    test_world_boss_damage_ledger_test.go:539: RegisterBoss(boss-1, 100, 1): not implemented
+--- FAIL: TestSettleStaysWithinBudget (0.00s)
+    test_world_boss_damage_ledger_test.go:580: RegisterBoss(boss-1, 40, 2): not implemented
+--- FAIL: TestSnapshotRestoresLedger (0.00s)
+    test_world_boss_damage_ledger_test.go:635: RegisterBoss(boss-1, 100, 10): not implemented
+--- FAIL: TestParallelHitsForSeparateBosses (0.00s)
+    test_world_boss_damage_ledger_test.go:707: RegisterBoss(boss-0, 10, 1): not implemented
+FAIL
+FAIL	gsb/batch67-go-game-world-boss-damage-ledger/tests	0.002s
+FAIL

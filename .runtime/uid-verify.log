@@ -1,0 +1,19 @@
+=== RUN   TestUid79707ConcurrentSamePlayerSettleExactlyOnce
+--- PASS: TestUid79707ConcurrentSamePlayerSettleExactlyOnce (0.00s)
+=== RUN   TestUid79707ConcurrentSamePlayerFirstHitJoinsOnce
+--- PASS: TestUid79707ConcurrentSamePlayerFirstHitJoinsOnce (0.00s)
+=== RUN   TestUid79707BadSnapshotsLeaveStateAndStatsUnchanged
+--- PASS: TestUid79707BadSnapshotsLeaveStateAndStatsUnchanged (0.00s)
+=== RUN   TestUid79707RandomRankingInvariants
+--- PASS: TestUid79707RandomRankingInvariants (0.00s)
+=== RUN   TestUid79707PerformanceRankAndHit100k
+    zz_uid79707_verify_test.go:289: 100k rank ledger: heapAlloc=26MiB sys=42MiB rss=36MiB
+    zz_uid79707_verify_test.go:309: Hit p99=960ns max=320ns
+    zz_uid79707_verify_test.go:325: Rank p99=2.08µs max=900ns
+--- PASS: TestUid79707PerformanceRankAndHit100k (0.06s)
+=== RUN   TestUid79707PerformanceSettle100k
+    zz_uid79707_verify_test.go:377: Settle p99=26.69µs max=4.03µs
+    zz_uid79707_verify_test.go:396: 100k settle ledger: heapAlloc=0MiB sys=90MiB rss=82MiB
+--- PASS: TestUid79707PerformanceSettle100k (0.08s)
+PASS
+ok  	gsb/batch67-go-game-world-boss-damage-ledger/tests	0.155s

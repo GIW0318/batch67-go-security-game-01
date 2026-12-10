@@ -1,0 +1,63 @@
+cat > perf_tmp_test.go <<'EOF'
+package task_test
+
+import (
+    "fmt"
+    "os"
+    "sort"
+    "testing"
+    "time"
+
+    impl "gsb/batch67-go-game-battle-pass-tier-ledger"
+)
+
+func rssMiB() float64 {
+    b, _ := os.ReadFile("/proc/self/status")
+    var kb float64
+    for _, line := range splitLines(string(b)) {
+        if len(line) > 6 && line[:6] == "VmRSS" {
+            fmt.Sscanf(line, "VmRSS: %f", &kb)
+        }
+    }
+    return kb / 1024
+}
+func splitLines(s string) []string {
+    var out []string
+    start := 0
+    for i := 0; i < len(s); i++ {
+        if s[i] == '\n' { out = append(out, s[start:i]); start = i+1 }
+    }
+    return out
+}
+func p99(d []time.Duration) time.Duration { sort.Slice(d, func(i,j int) bool { return d[i]<d[j] }); return d[(len(d)*99)/100] }
+
+func TestPerfTmp(t *testing.T) {
+    const n = 100000
+    cfg := impl.BattlePassConfig{MaxPlayers:n, MaxTiers:n, MaxXPGrant:100, MaxRewardUnits:100, ClaimBudget:64}
+    l := impl.NewBattlePassTierLedger(cfg)
+    for i:=0;i<n;i++ { _,err:=l.RegisterTier(impl.TierRequest{Tier:i+1,RequiredXP:i*2,RewardUnits:1+i%100}); if err!=nil { t.Fatal(err) } }
+    for i:=0;i<n;i++ { _,err:=l.Enroll(fmt.Sprintf("p%06d",i), i*2); if err!=nil { t.Fatal(err) } }
+    base := impl.TrackFrom(99999, 2)
+    if len(base)!=1 || base[0].Tier!=99999 { t.Fatal(base) }
+    // enroll one more player? player p99999 at tier100000 still okay.
+    grants := make([]time.Duration, 10000)
+    for i:=range grants { pid:=fmt.Sprintf("p%06d", i%n); start:=time.Now(); _,err:=l.GrantXP(pid, 100); if err!=nil { t.Fatal(err) }; grants[i]=time.Since(start) }
+    claims := make([]time.Duration, 10000)
+    for i:=range claims { pid:=fmt.Sprintf("p%06d", i%n); start:=time.Now(); _,err:=l.ClaimReward(pid, 100000); if err!=nil { t.Fatal(err) }; claims[i]=time.Since(start) }
+    tracks := make([]time.Duration, 100000)
+    for i:=range tracks { startTier:=1+(i*7919)%n; start:=time.Now(); x:=l.TrackFrom(startTier, 16); if len(x)==0 { t.Fatal("empty") }; tracks[i]=time.Since(start) }
+    audits := make([]time.Duration, 5000)
+    for i:=range audits { start:=time.Now(); _,err:=l.Audit(); if err!=nil {t.Fatal(err)}; audits[i]=time.Since(start) }
+    t.Logf("RSS=%.1f MiB heap=%d MiB sys=%d MiB grant99=%v claim99=%v track99=%v audit99=%v",
+      rssMiB(), heapMiB(), sysMiB(), p99(grants), p99(claims), p99(tracks), p99(audits))
+}
+EOF
+# add runtime mem helper through a second file
+cat > perf_mem_tmp_test.go <<'EOF'
+package task_test
+
+import "runtime"
+func heapMiB() uint64 { var m runtime.MemStats; runtime.ReadMemStats(&m); return m.HeapAlloc>>20 }
+func sysMiB() uint64 { var m runtime.MemStats; runtime.ReadMemStats(&m); return m.Sys>>20 }
+EOF
+GOCACHE=/tmp/go-build-cache go test . -run TestPerfTmp -count=1 -v -timeout 120s

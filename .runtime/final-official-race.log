@@ -1,0 +1,32 @@
+=== RUN   TestNewBossLedgerReportsEmptyState
+--- PASS: TestNewBossLedgerReportsEmptyState (0.00s)
+=== RUN   TestConfigureReplacesBounds
+--- PASS: TestConfigureReplacesBounds (0.00s)
+=== RUN   TestConfigureRejectsInvalidBounds
+--- PASS: TestConfigureRejectsInvalidBounds (0.00s)
+=== RUN   TestRegisterBossCreatesOpenBoss
+--- PASS: TestRegisterBossCreatesOpenBoss (0.00s)
+=== RUN   TestHitAccumulatesDamage
+--- PASS: TestHitAccumulatesDamage (0.00s)
+=== RUN   TestRankingOrdersParticipants
+--- PASS: TestRankingOrdersParticipants (0.00s)
+=== RUN   TestDefeatAndSettlePlayer
+--- PASS: TestDefeatAndSettlePlayer (0.00s)
+=== RUN   TestSettleBatchPaysEachOnce
+--- PASS: TestSettleBatchPaysEachOnce (0.00s)
+=== RUN   TestRegisterBossRejectsInvalidRequest
+--- PASS: TestRegisterBossRejectsInvalidRequest (0.00s)
+=== RUN   TestHitRejectsInvalidHit
+--- PASS: TestHitRejectsInvalidHit (0.00s)
+=== RUN   TestSettlePlayerRejectsInvalidRequest
+--- PASS: TestSettlePlayerRejectsInvalidRequest (0.00s)
+=== RUN   TestParticipantCapacityIsSharedPerBoss
+--- PASS: TestParticipantCapacityIsSharedPerBoss (0.00s)
+=== RUN   TestSettleStaysWithinBudget
+--- PASS: TestSettleStaysWithinBudget (0.00s)
+=== RUN   TestSnapshotRestoresLedger
+--- PASS: TestSnapshotRestoresLedger (0.00s)
+=== RUN   TestParallelHitsForSeparateBosses
+--- PASS: TestParallelHitsForSeparateBosses (0.00s)
+PASS
+ok  	gsb/batch67-go-game-world-boss-damage-ledger/tests	1.013s
