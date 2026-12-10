@@ -2,12 +2,10 @@ package task
 
 import (
 	"errors"
+	"sort"
+	"strconv"
 	"sync"
 )
-
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the WAF bot score ledger.
 var (
@@ -143,16 +141,29 @@ type Watermark struct {
 	Bytes      int
 }
 
-// scoreRecord is the private state of one tracked score.
+// scoreKey is the immutable identity of one folded score. A struct key keeps
+// client and signal independent of separators or embedded NUL bytes.
+type scoreKey struct {
+	client string
+	signal string
+}
+
+// scoreRecord is the private state of one tracked score. The four link fields
+// form doubly linked client and signal membership lists without allocating
+// one nested map per client or signal.
 type scoreRecord struct {
-	id      string
-	client  string
-	signal  string
-	verdict string
-	score   int
-	hits    int
-	bytes   int
-	seq     uint64
+	id         string
+	client     string
+	signal     string
+	verdict    string
+	score      int
+	hits       int
+	bytes      int
+	seq        uint64
+	clientPrev *scoreRecord
+	clientNext *scoreRecord
+	signalPrev *scoreRecord
+	signalNext *scoreRecord
 }
 
 // clientState is the private aggregate of one tracked client.
@@ -166,6 +177,21 @@ type clientState struct {
 	lastVerdict string
 	bytes       int
 	blockSeq    uint64
+	blockPrev   *clientState
+	blockNext   *clientState
+	scoreHead   *scoreRecord
+	scoreTail   *scoreRecord
+}
+
+// signalGroup is the mutable index aggregate for one signal. Because one
+// client/signal pair has exactly one record, count is both score count and
+// distinct client count.
+type signalGroup struct {
+	signal string
+	head   *scoreRecord
+	tail   *scoreRecord
+	count  int
+	bytes  int
 }
 
 // BotScoreLedger keeps client scores, the signal index that groups them, the
@@ -177,15 +203,18 @@ type BotScoreLedger struct {
 	seq        uint64
 	blockSeq   uint64
 	blocked    int
-	scores     map[string]*scoreRecord
-	keys       map[string]string
-	clients    map[string]*clientState
-	bySignal   map[string]map[string]struct{}
-	byClient   map[string]map[string]struct{}
-	verdicts   map[string]int
-	stats      Stats
-	mark       Watermark
-	marked     bool
+
+	scores   map[scoreKey]*scoreRecord
+	clients  map[string]*clientState
+	signals  map[string]*signalGroup
+	verdicts map[string]int
+
+	blockHead *clientState
+	blockTail *clientState
+
+	stats  Stats
+	mark   Watermark
+	marked bool
 }
 
 // NewBotScoreLedger builds an empty ledger with the given bounds.
@@ -193,148 +222,710 @@ func NewBotScoreLedger(cfg Config) *BotScoreLedger {
 	return &BotScoreLedger{
 		cfg:        cfg,
 		generation: 1,
-		scores:     make(map[string]*scoreRecord),
-		keys:       make(map[string]string),
+		stats:      Stats{Generation: 1},
+		scores:     make(map[scoreKey]*scoreRecord),
 		clients:    make(map[string]*clientState),
-		bySignal:   make(map[string]map[string]struct{}),
-		byClient:   make(map[string]map[string]struct{}),
+		signals:    make(map[string]*signalGroup),
 		verdicts:   make(map[string]int),
 	}
 }
 
 // Config returns the bounds the instance was built with.
 func (l *BotScoreLedger) Config() Config {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.cfg
 }
 
 // Configure replaces the bounds after validating them.
 func (l *BotScoreLedger) Configure(cfg Config) error {
-	return errNotImplemented
+	if !validConfig(cfg) {
+		return ErrInvalidInput
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cfg = cfg
+	return nil
 }
 
 // Score records one reported client score, folding repeat reports of the same
 // client and signal into the already tracked score.
 func (l *BotScoreLedger) Score(in ScoreInput) (ScoreReceipt, error) {
-	return ScoreReceipt{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.scoreLocked(in)
 }
 
 // ScoreBatch records a run of client scores in one call.
 func (l *BotScoreLedger) ScoreBatch(items []ScoreInput) (BatchResult, error) {
-	return BatchResult{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if len(items) > l.cfg.BatchLimit {
+		return BatchResult{}, ErrInvalidInput
+	}
+	for _, in := range items {
+		if !validScoreInput(in, l.cfg.MaxNoteBytes) {
+			return BatchResult{}, ErrInvalidInput
+		}
+	}
+	if err := l.checkBatchQuotaLocked(items); err != nil {
+		return BatchResult{}, err
+	}
+
+	result := BatchResult{
+		Submitted: len(items),
+		Receipts:  make([]ScoreReceipt, 0, len(items)),
+	}
+	for _, in := range items {
+		receipt, err := l.scoreLocked(in)
+		if err != nil {
+			return BatchResult{}, err
+		}
+		result.Receipts = append(result.Receipts, receipt)
+		if receipt.Duplicate {
+			result.Duplicates++
+		} else {
+			result.Created++
+		}
+	}
+	result.Clients = len(l.clients)
+	result.Scores = len(l.scores)
+	l.stats.Batches++
+	return result, nil
 }
 
 // Block marks one tracked client as blocked with the given reason.
 func (l *BotScoreLedger) Block(client, reason string) (BlockVerdict, error) {
-	return BlockVerdict{}, errNotImplemented
+	if client == "" || reason == "" {
+		return BlockVerdict{}, ErrInvalidInput
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	current, ok := l.clients[client]
+	if !ok {
+		return BlockVerdict{}, ErrClientMissing
+	}
+	if current.status == StatusBlocked {
+		return BlockVerdict{}, ErrAlreadyBlocked
+	}
+
+	l.blockSeq++
+	current.status = StatusBlocked
+	current.reason = reason
+	current.blockSeq = l.blockSeq
+	l.appendBlockedTailLocked(current)
+	l.blocked++
+	l.stats.Blocked++
+
+	return BlockVerdict{
+		Client:  client,
+		Status:  StatusBlocked,
+		Blocked: true,
+		Reason:  reason,
+		Scores:  current.scores,
+		Bytes:   current.bytes,
+	}, nil
 }
 
 // Unblock marks one blocked client as active again.
 func (l *BotScoreLedger) Unblock(client string) (BlockVerdict, error) {
-	return BlockVerdict{}, errNotImplemented
+	if client == "" {
+		return BlockVerdict{}, ErrInvalidInput
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	current, ok := l.clients[client]
+	if !ok {
+		return BlockVerdict{}, ErrClientMissing
+	}
+	if current.status != StatusBlocked {
+		return BlockVerdict{}, ErrNotBlocked
+	}
+
+	l.removeBlockedLinkLocked(current)
+	current.status = StatusActive
+	current.reason = ""
+	current.blockSeq = 0
+	l.blocked--
+	l.stats.Unblocked++
+
+	return BlockVerdict{
+		Client:    client,
+		Status:    StatusActive,
+		Unblocked: true,
+		Reason:    "",
+		Scores:    current.scores,
+		Bytes:     current.bytes,
+	}, nil
 }
 
 // PurgeBlocked drops the oldest blocked clients beyond the retention count.
 func (l *BotScoreLedger) PurgeBlocked(keep int) (PurgeResult, error) {
-	return PurgeResult{}, errNotImplemented
+	if keep < 0 {
+		return PurgeResult{}, ErrInvalidInput
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if keep >= l.blocked {
+		return PurgeResult{}, nil
+	}
+
+	result := PurgeResult{}
+	nextClient := l.blockHead
+	for removed := 0; removed < l.blocked-keep; removed++ {
+		if nextClient == nil {
+			break
+		}
+		current := nextClient
+		nextClient = current.blockNext
+
+		scores, noteBytes := l.deleteClientLocked(current)
+		result.Dropped += scores
+		result.Bytes += noteBytes
+		result.Clients++
+	}
+
+	l.blockHead = nextClient
+	if nextClient != nil {
+		nextClient.blockPrev = nil
+	} else {
+		l.blockTail = nil
+	}
+
+	l.blocked -= result.Clients
+	l.stats.Purged += result.Dropped
+	return result, nil
 }
 
 // DropSignal drops every score tracked under one signal.
 func (l *BotScoreLedger) DropSignal(signal string) (PurgeResult, error) {
-	return PurgeResult{}, errNotImplemented
+	if signal == "" {
+		return PurgeResult{}, ErrInvalidInput
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	group, ok := l.signals[signal]
+	if !ok {
+		return PurgeResult{}, ErrSignalMissing
+	}
+
+	result := PurgeResult{}
+	affectedClients := make(map[string]struct{})
+	for record := group.head; record != nil; {
+		nextRecord := record.signalNext
+		affectedClients[record.client] = struct{}{}
+		l.removeScoreLocked(record)
+		result.Dropped++
+		result.Bytes += record.bytes
+		l.stats.Dropped++
+		record = nextRecord
+	}
+
+	for clientName := range affectedClients {
+		current := l.clients[clientName]
+		if current == nil {
+			continue
+		}
+		if current.scoreHead == nil {
+			if current.status == StatusBlocked {
+				l.removeBlockedLinkLocked(current)
+				l.blocked--
+			}
+			delete(l.clients, clientName)
+			l.stats.Clients--
+			result.Clients++
+			continue
+		}
+
+		current.scores = 0
+		current.bytes = 0
+		maxScore := -1
+		var newest *scoreRecord
+		for record := current.scoreHead; record != nil; record = record.clientNext {
+			current.scores++
+			current.bytes += record.bytes
+			if record.score > maxScore {
+				maxScore = record.score
+			}
+			if newest == nil || record.seq > newest.seq {
+				newest = record
+			}
+		}
+		current.maxScore = maxScore
+		if newest != nil {
+			current.lastVerdict = newest.verdict
+		}
+	}
+
+	return result, nil
 }
 
 // Client reports one tracked client aggregate.
 func (l *BotScoreLedger) Client(client string) (ClientView, bool) {
-	return ClientView{}, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	current, ok := l.clients[client]
+	if !ok {
+		return ClientView{}, false
+	}
+	return ClientView{
+		Client:      current.client,
+		Status:      current.status,
+		Reason:      current.reason,
+		Scores:      current.scores,
+		Events:      current.events,
+		MaxScore:    current.maxScore,
+		LastVerdict: current.lastVerdict,
+		Bytes:       current.bytes,
+	}, true
 }
 
 // Lookup reports the score folded from one client and signal.
 func (l *BotScoreLedger) Lookup(client, signal string) (ScoreRecord, bool) {
-	return ScoreRecord{}, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	record, ok := l.scores[scoreKey{client: client, signal: signal}]
+	if !ok {
+		return ScoreRecord{}, false
+	}
+	return ScoreRecord{
+		ID:      record.id,
+		Client:  record.client,
+		Signal:  record.signal,
+		Verdict: record.verdict,
+		Score:   record.score,
+		Hits:    record.hits,
+		Bytes:   record.bytes,
+	}, true
 }
 
 // ClientIDs reports the tracked client identifiers in lexical order.
 func (l *BotScoreLedger) ClientIDs() []string {
-	return nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	ids := make([]string, 0, len(l.clients))
+	for client := range l.clients {
+		ids = append(ids, client)
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 // SignalBucket reports the index aggregate of one signal.
 func (l *BotScoreLedger) SignalBucket(signal string) (SignalBucket, bool) {
-	return SignalBucket{}, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	group, ok := l.signals[signal]
+	if !ok {
+		return SignalBucket{}, false
+	}
+
+	bucket := SignalBucket{
+		Signal:  signal,
+		Clients: group.count,
+		Scores:  group.count,
+		Bytes:   group.bytes,
+	}
+	for record := group.head; record != nil; record = record.signalNext {
+		if client := l.clients[record.client]; client != nil && client.status == StatusBlocked {
+			bucket.Blocked++
+		}
+	}
+	return bucket, true
 }
 
 // Signals reports the signal names present in the index in lexical order.
 func (l *BotScoreLedger) Signals() []string {
-	return nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	names := make([]string, 0, len(l.signals))
+	for signal := range l.signals {
+		names = append(names, signal)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // VerdictCount reports how many tracked scores carry one verdict.
 func (l *BotScoreLedger) VerdictCount(verdict string) int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.verdicts[verdict]
 }
 
 // BlockedCount reports how many tracked clients are blocked.
 func (l *BotScoreLedger) BlockedCount() int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.blocked
 }
 
 // ClientCount reports how many clients are tracked.
 func (l *BotScoreLedger) ClientCount() int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.clients)
 }
 
 // ScoreCount reports how many distinct scores are tracked.
 func (l *BotScoreLedger) ScoreCount() int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.scores)
 }
 
 // Bytes reports the retained note bytes of the instance.
 func (l *BotScoreLedger) Bytes() int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.stats.Bytes
 }
 
 // Budget reports the current note byte budget.
 func (l *BotScoreLedger) Budget() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.cfg.ByteBudget
 }
 
 // SetBudget replaces the note byte budget after validating it.
 func (l *BotScoreLedger) SetBudget(bytes int) error {
-	return errNotImplemented
+	if bytes <= 0 {
+		return ErrInvalidInput
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cfg.ByteBudget = bytes
+	return nil
 }
 
 // SetRetention replaces the blocked client retention count after validating
 // it.
 func (l *BotScoreLedger) SetRetention(keep int) error {
-	return errNotImplemented
+	if keep <= 0 {
+		return ErrInvalidInput
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cfg.RetainBlocked = keep
+	return nil
 }
 
 // Checkpoint advances the instance generation and returns the new marker.
 func (l *BotScoreLedger) Checkpoint() (Watermark, error) {
-	return Watermark{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.generation++
+	l.stats.Generation = l.generation
+	l.mark = Watermark{
+		Generation: l.generation,
+		Clients:    len(l.clients),
+		Scores:     len(l.scores),
+		Bytes:      l.stats.Bytes,
+	}
+	l.marked = true
+	return l.mark, nil
 }
 
 // Watermark reports the current checkpoint marker.
 func (l *BotScoreLedger) Watermark() (Watermark, bool) {
-	return Watermark{}, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.mark, l.marked
 }
 
 // Generation reports the current checkpoint generation.
 func (l *BotScoreLedger) Generation() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.generation
 }
 
 // Stats reports the counters of the instance.
 func (l *BotScoreLedger) Stats() Stats {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.stats
 }
 
-// Snapshot exports an opaque copy of the whole instance.
-func (l *BotScoreLedger) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+func validConfig(cfg Config) bool {
+	return cfg.MaxClients > 0 &&
+		cfg.MaxSignals > 0 &&
+		cfg.MaxNoteBytes > 0 &&
+		cfg.BatchLimit > 0 &&
+		cfg.RetainBlocked > 0 &&
+		cfg.ByteBudget > 0
 }
 
-// Restore replaces the instance state with a snapshot.
-func (l *BotScoreLedger) Restore(data []byte) error {
-	return errNotImplemented
+func validScoreInput(in ScoreInput, maxNoteBytes int) bool {
+	return in.Client != "" &&
+		in.Signal != "" &&
+		in.Verdict != "" &&
+		in.Score >= 0 &&
+		in.Score <= 100 &&
+		len(in.Note) <= maxNoteBytes
+}
+
+func scoreReceiptFromRecord(record *scoreRecord, duplicate bool) ScoreReceipt {
+	return ScoreReceipt{
+		ScoreID:   record.id,
+		Duplicate: duplicate,
+		Hits:      record.hits,
+		Score:     record.score,
+		Verdict:   record.verdict,
+		Bytes:     record.bytes,
+	}
+}
+
+func (l *BotScoreLedger) scoreLocked(in ScoreInput) (ScoreReceipt, error) {
+	if !validScoreInput(in, l.cfg.MaxNoteBytes) {
+		return ScoreReceipt{}, ErrInvalidInput
+	}
+
+	key := scoreKey{client: in.Client, signal: in.Signal}
+	if record, ok := l.scores[key]; ok {
+		record.hits++
+		if client := l.clients[in.Client]; client != nil {
+			client.events++
+		}
+		l.stats.Events++
+		l.stats.Duplicates++
+		return scoreReceiptFromRecord(record, true), nil
+	}
+
+	noteBytes := len(in.Note)
+	client, clientExists := l.clients[in.Client]
+	if !clientExists && len(l.clients) >= l.cfg.MaxClients {
+		return ScoreReceipt{}, ErrClientQuota
+	}
+	group, signalExists := l.signals[in.Signal]
+	if !signalExists && len(l.signals) >= l.cfg.MaxSignals {
+		return ScoreReceipt{}, ErrSignalQuota
+	}
+	if l.stats.Bytes+noteBytes > l.cfg.ByteBudget {
+		return ScoreReceipt{}, ErrByteBudget
+	}
+
+	l.seq++
+	record := &scoreRecord{
+		id:      "score-" + strconv.FormatUint(l.seq, 10),
+		client:  in.Client,
+		signal:  in.Signal,
+		verdict: in.Verdict,
+		score:   in.Score,
+		hits:    1,
+		bytes:   noteBytes,
+		seq:     l.seq,
+	}
+	l.scores[key] = record
+	l.verdicts[in.Verdict]++
+	l.stats.Scores++
+	l.stats.Events++
+	l.stats.Created++
+	l.stats.Bytes += noteBytes
+
+	if !clientExists {
+		client = &clientState{
+			client:      in.Client,
+			status:      StatusActive,
+			scores:      1,
+			events:      1,
+			maxScore:    in.Score,
+			lastVerdict: in.Verdict,
+			bytes:       noteBytes,
+		}
+		l.clients[in.Client] = client
+		l.stats.Clients++
+	} else {
+		client.scores++
+		client.events++
+		if in.Score > client.maxScore {
+			client.maxScore = in.Score
+		}
+		client.lastVerdict = in.Verdict
+		client.bytes += noteBytes
+	}
+	appendClientScoreTailLocked(client, record)
+
+	if !signalExists {
+		group = &signalGroup{signal: in.Signal}
+		l.signals[in.Signal] = group
+	}
+	appendSignalScoreTailLocked(group, record)
+
+	return scoreReceiptFromRecord(record, false), nil
+}
+
+func (l *BotScoreLedger) checkBatchQuotaLocked(items []ScoreInput) error {
+	pendingClients := make(map[string]struct{})
+	pendingSignals := make(map[string]struct{})
+	pendingKeys := make(map[scoreKey]struct{})
+	pendingBytes := 0
+
+	for _, in := range items {
+		key := scoreKey{client: in.Client, signal: in.Signal}
+		if _, exists := l.scores[key]; exists {
+			continue
+		}
+		if _, pending := pendingKeys[key]; pending {
+			continue
+		}
+		pendingKeys[key] = struct{}{}
+
+		if _, clientExists := l.clients[in.Client]; !clientExists {
+			if _, pending := pendingClients[in.Client]; !pending {
+				if len(l.clients)+len(pendingClients) >= l.cfg.MaxClients {
+					return ErrClientQuota
+				}
+				pendingClients[in.Client] = struct{}{}
+			}
+		}
+
+		if _, signalExists := l.signals[in.Signal]; !signalExists {
+			if _, pending := pendingSignals[in.Signal]; !pending {
+				if len(l.signals)+len(pendingSignals) >= l.cfg.MaxSignals {
+					return ErrSignalQuota
+				}
+				pendingSignals[in.Signal] = struct{}{}
+			}
+		}
+
+		noteBytes := len(in.Note)
+		if l.stats.Bytes+pendingBytes+noteBytes > l.cfg.ByteBudget {
+			return ErrByteBudget
+		}
+		pendingBytes += noteBytes
+	}
+	return nil
+}
+
+func (l *BotScoreLedger) appendBlockedTailLocked(current *clientState) {
+	current.blockPrev = l.blockTail
+	current.blockNext = nil
+	if l.blockTail != nil {
+		l.blockTail.blockNext = current
+	} else {
+		l.blockHead = current
+	}
+	l.blockTail = current
+}
+
+func (l *BotScoreLedger) removeBlockedLinkLocked(current *clientState) {
+	if current.blockPrev != nil {
+		current.blockPrev.blockNext = current.blockNext
+	} else {
+		l.blockHead = current.blockNext
+	}
+	if current.blockNext != nil {
+		current.blockNext.blockPrev = current.blockPrev
+	} else {
+		l.blockTail = current.blockPrev
+	}
+	current.blockPrev = nil
+	current.blockNext = nil
+}
+
+func appendClientScoreTailLocked(client *clientState, record *scoreRecord) {
+	record.clientPrev = client.scoreTail
+	record.clientNext = nil
+	if client.scoreTail != nil {
+		client.scoreTail.clientNext = record
+	} else {
+		client.scoreHead = record
+	}
+	client.scoreTail = record
+}
+
+func appendSignalScoreTailLocked(group *signalGroup, record *scoreRecord) {
+	record.signalPrev = group.tail
+	record.signalNext = nil
+	if group.tail != nil {
+		group.tail.signalNext = record
+	} else {
+		group.head = record
+	}
+	group.tail = record
+	group.count++
+	group.bytes += record.bytes
+}
+
+func (l *BotScoreLedger) removeScoreLocked(record *scoreRecord) {
+	key := scoreKey{client: record.client, signal: record.signal}
+	delete(l.scores, key)
+
+	if client := l.clients[record.client]; client != nil {
+		if record.clientPrev != nil {
+			record.clientPrev.clientNext = record.clientNext
+		} else {
+			client.scoreHead = record.clientNext
+		}
+		if record.clientNext != nil {
+			record.clientNext.clientPrev = record.clientPrev
+		} else {
+			client.scoreTail = record.clientPrev
+		}
+	}
+
+	if group := l.signals[record.signal]; group != nil {
+		if record.signalPrev != nil {
+			record.signalPrev.signalNext = record.signalNext
+		} else {
+			group.head = record.signalNext
+		}
+		if record.signalNext != nil {
+			record.signalNext.signalPrev = record.signalPrev
+		} else {
+			group.tail = record.signalPrev
+		}
+		group.count--
+		group.bytes -= record.bytes
+		if group.count == 0 {
+			delete(l.signals, record.signal)
+		}
+	}
+
+	if verdictCount := l.verdicts[record.verdict] - 1; verdictCount > 0 {
+		l.verdicts[record.verdict] = verdictCount
+	} else {
+		delete(l.verdicts, record.verdict)
+	}
+
+	l.stats.Scores--
+	l.stats.Bytes -= record.bytes
+
+	record.clientPrev = nil
+	record.clientNext = nil
+	record.signalPrev = nil
+	record.signalNext = nil
+}
+
+func (l *BotScoreLedger) deleteClientLocked(current *clientState) (int, int) {
+	removedScores := 0
+	removedBytes := 0
+	for record := current.scoreHead; record != nil; {
+		nextRecord := record.clientNext
+		l.removeScoreLocked(record)
+		removedScores++
+		removedBytes += record.bytes
+		record = nextRecord
+	}
+
+	delete(l.clients, current.client)
+	l.stats.Clients--
+	return removedScores, removedBytes
 }
