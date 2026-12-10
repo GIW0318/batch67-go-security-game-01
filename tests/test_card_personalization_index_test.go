@@ -540,7 +540,7 @@ func TestSnapshotRoundTripKeepsCards(t *testing.T) {
 	if len(data) == 0 {
 		t.Fatal("Snapshot returned an empty payload")
 	}
-	fresh := impl.NewPersonalizer(impl.CardConfig{MaxCards: 2, BatchCap: 1, KeySetVersions: 1, SealBudget: 1})
+	fresh := impl.NewPersonalizer(impl.CardConfig{MaxCards: 2, BatchCap: 1, KeySetVersions: 2, SealBudget: 1})
 	openCardBatch(t, fresh, "batch-7", 2)
 	if err := fresh.Restore(data); err != nil {
 		t.Fatalf("Restore: %v", err)
@@ -558,12 +558,12 @@ func TestSnapshotRoundTripKeepsCards(t *testing.T) {
 		t.Fatalf("CardCount() after restore = %d, want 2", got)
 	}
 	first, ok := fresh.Card("card-1")
-	if !ok || first.State != impl.CardActive || first.KeySet != 2 || first.Revision != 3 {
-		t.Fatalf("Card(card-1) after restore = %+v/%v, want the active card at revision 3", first, ok)
+	if !ok || first.State != impl.CardActive || first.KeySet != 2 || first.Revision != 4 {
+		t.Fatalf("Card(card-1) after restore = %+v/%v, want the active card at revision 4", first, ok)
 	}
 	second, ok := fresh.Card("card-2")
-	if !ok || second.State != impl.CardPersonalized || second.KeySet != 2 || second.Revision != 2 {
-		t.Fatalf("Card(card-2) after restore = %+v/%v, want the personalized card at revision 2", second, ok)
+	if !ok || second.State != impl.CardPersonalized || second.KeySet != 2 || second.Revision != 3 {
+		t.Fatalf("Card(card-2) after restore = %+v/%v, want the personalized card at revision 3", second, ok)
 	}
 	if got := fresh.BatchCardCount("batch-7"); got != 2 {
 		t.Fatalf("BatchCardCount(batch-7) after restore = %d, want 2", got)
