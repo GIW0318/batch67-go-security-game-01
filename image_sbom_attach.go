@@ -7,10 +7,6 @@ import (
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
-
 // Errors reported by the SBOM attach ledger.
 var (
 	ErrInvalidArgument       = errors.New("invalid argument")
@@ -32,23 +28,16 @@ const (
 	ImageAttached = "attached"
 )
 
+const sbomSnapshotFormat = "gsb-batch67-image-sbom-attach/v1"
+const sbomSnapshotVersion = 1
+
 // Config bounds one SBOM attach ledger.
 type Config struct {
-	// MaxImages caps the number of live images. A removed image releases its
-	// slot immediately while its tombstone stays on the books.
-	MaxImages int
-	// MaxComponentsPerImage caps how many components one attached SBOM may
-	// carry.
+	MaxImages             int
 	MaxComponentsPerImage int
-	// MaxComponentLinks caps the total number of live image to component
-	// links.
-	MaxComponentLinks int
-	// MaxUniqueComponents caps the number of distinct component identities
-	// the index may hold.
-	MaxUniqueComponents int
-	// RetentionGenerations is how many generations a removed image stays
-	// authoritative before it may be reclaimed.
-	RetentionGenerations uint64
+	MaxComponentLinks     int
+	MaxUniqueComponents   int
+	RetentionGenerations  uint64
 }
 
 // ImageSpec is the caller supplied definition of one image.
@@ -65,8 +54,7 @@ type ComponentSpec struct {
 	License string
 }
 
-// ImageRecord is the externally visible state of one image. It carries the
-// identifiers, the lifecycle state and the component count only.
+// ImageRecord is the externally visible state of one image.
 type ImageRecord struct {
 	ImageID        string
 	Repository     string
@@ -78,8 +66,6 @@ type ImageRecord struct {
 }
 
 // ComponentRecord is the externally visible state of one component identity.
-// It carries the component fields and how many live images include it; the
-// image identifiers stay in the implementation.
 type ComponentRecord struct {
 	Name       string
 	Version    string
@@ -114,10 +100,8 @@ type Stats struct {
 	Revision         uint64
 }
 
-// ImageSBOMAttachLedger keeps the image table, the per-image component lists,
-// the component index and the repository index coupled through one revision,
-// one generation and one set of capacity budgets. A component lookup resolves
-// through the component index instead of walking every image.
+// ImageSBOMAttachLedger keeps the image table, per-image component lists and
+// component/repository indexes coupled through one revision and generation.
 type ImageSBOMAttachLedger struct {
 	cfg             Config
 	mu              sync.Mutex
@@ -125,14 +109,11 @@ type ImageSBOMAttachLedger struct {
 	revision        uint64
 	images          map[string]*imageEntry
 	componentIndex  map[string]*componentIndexEntry
-	imageComponents map[string][]string
 	repositoryIndex map[string][]string
 	stats           Stats
 	lastCompaction  CompactReport
 }
 
-// imageEntry is the private record of one image. Removed images stay as
-// tombstones until the retention window is exhausted.
 type imageEntry struct {
 	ImageID       string
 	Repository    string
@@ -145,17 +126,16 @@ type imageEntry struct {
 	RemovedAt     uint64
 }
 
-// componentIndexEntry is the private record of one component identity and the
-// image identifiers that include it.
 type componentIndexEntry struct {
 	Name     string
 	Version  string
 	License  string
-	ImageIDs map[string]bool
+	ImageIDs []string
 }
 
-// sbomAttachSnapshot is the serialized form written by Snapshot.
 type sbomAttachSnapshot struct {
+	Format         string
+	Version        int
 	Config         Config
 	Generation     uint64
 	Revision       uint64
@@ -165,173 +145,670 @@ type sbomAttachSnapshot struct {
 	LastCompaction CompactReport
 }
 
-// NewImageSBOMAttachLedger builds an empty attach ledger with the given
-// bounds.
+type preparedComponent struct {
+	Key     string
+	Name    string
+	Version string
+	License string
+}
+
 func NewImageSBOMAttachLedger(cfg Config) *ImageSBOMAttachLedger {
 	return &ImageSBOMAttachLedger{
 		cfg:             cfg,
 		generation:      1,
 		images:          make(map[string]*imageEntry),
 		componentIndex:  make(map[string]*componentIndexEntry),
-		imageComponents: make(map[string][]string),
 		repositoryIndex: make(map[string][]string),
+		stats:           Stats{Generation: 1},
 	}
 }
 
-// Config returns the bounds the ledger was built with.
 func (l *ImageSBOMAttachLedger) Config() Config {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.cfg
 }
 
-// Configure replaces the bounds of the ledger. A degenerate configuration is
-// rejected without changing the ledger or its existing records. A new bound
-// below the current usage never evicts a record.
 func (l *ImageSBOMAttachLedger) Configure(cfg Config) error {
-	return errNotImplemented
+	if !validConfig(cfg) {
+		return ErrInvalidArgument
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cfg = cfg
+	return nil
 }
 
-// RegisterImage installs one pending image at the current generation and
-// inserts it into the repository index. Empty identifiers, a duplicate image
-// identifier and a full image table are rejected; a rejected image changes
-// nothing.
 func (l *ImageSBOMAttachLedger) RegisterImage(spec ImageSpec) (ImageRecord, error) {
-	return ImageRecord{}, errNotImplemented
+	if spec.ImageID == "" || spec.Repository == "" || spec.Digest == "" {
+		return ImageRecord{}, ErrInvalidArgument
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if _, exists := l.images[spec.ImageID]; exists {
+		return ImageRecord{}, ErrImageExists
+	}
+	if l.stats.Images >= l.cfg.MaxImages {
+		return ImageRecord{}, ErrImageCapacity
+	}
+
+	l.revision++
+	entry := &imageEntry{
+		ImageID:    spec.ImageID,
+		Repository: spec.Repository,
+		Digest:     spec.Digest,
+		State:      ImagePending,
+		Revision:   l.revision,
+		Generation: l.generation,
+	}
+	l.images[entry.ImageID] = entry
+
+	repositoryImages := l.repositoryIndex[entry.Repository]
+	if len(repositoryImages) == 0 {
+		l.stats.Repositories++
+	}
+	l.repositoryIndex[entry.Repository] = insertSortedString(repositoryImages, entry.ImageID)
+
+	l.stats.Images++
+	l.stats.PendingImages++
+	l.stats.RegisteredImages++
+	l.stats.Generation = l.generation
+	l.stats.Revision = l.revision
+	return imageRecord(entry), nil
 }
 
-// AttachSBOM attaches one SBOM to one pending image, inserts every component
-// into the component index and the per-image list and advances the revision in
-// the same critical section. Attaching to the same image concurrently must
-// produce exactly one success; later arrivals return ErrSBOMAttached without
-// changing counters. Empty identifiers, empty or duplicate components, a
-// licence conflict, an unknown or attached image, an exhausted per-image
-// component budget, a full link budget and a full unique component budget are
-// rejected.
 func (l *ImageSBOMAttachLedger) AttachSBOM(imageID string, components []ComponentSpec) (ImageRecord, error) {
-	return ImageRecord{}, errNotImplemented
+	if imageID == "" || len(components) == 0 {
+		return ImageRecord{}, ErrInvalidArgument
+	}
+
+	prepared := make([]preparedComponent, 0, len(components))
+	seenKeys := make(map[string]struct{}, len(components))
+	for _, component := range components {
+		if component.Name == "" || component.Version == "" || component.License == "" {
+			return ImageRecord{}, ErrInvalidArgument
+		}
+		key := componentKey(component.Name, component.Version)
+		if _, duplicate := seenKeys[key]; duplicate {
+			return ImageRecord{}, ErrComponentDuplicate
+		}
+		seenKeys[key] = struct{}{}
+		prepared = append(prepared, preparedComponent{
+			Key: key, Name: component.Name, Version: component.Version, License: component.License,
+		})
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	entry := l.images[imageID]
+	if entry == nil || entry.Removed {
+		return ImageRecord{}, ErrImageNotFound
+	}
+	if entry.State == ImageAttached || len(entry.ComponentKeys) > 0 {
+		return ImageRecord{}, ErrSBOMAttached
+	}
+	if len(prepared) > l.cfg.MaxComponentsPerImage {
+		return ImageRecord{}, ErrComponentCapacity
+	}
+
+	newUniqueComponents := 0
+	for _, component := range prepared {
+		indexEntry := l.componentIndex[component.Key]
+		if indexEntry == nil {
+			newUniqueComponents++
+			continue
+		}
+		if indexEntry.License != component.License {
+			return ImageRecord{}, ErrComponentConflict
+		}
+	}
+	if l.stats.ComponentLinks+len(prepared) > l.cfg.MaxComponentLinks {
+		return ImageRecord{}, ErrComponentLinkCapacity
+	}
+	if l.stats.Components+newUniqueComponents > l.cfg.MaxUniqueComponents {
+		return ImageRecord{}, ErrComponentCapacity
+	}
+
+	keys := make([]string, len(prepared))
+	for index, component := range prepared {
+		keys[index] = component.Key
+	}
+	entry.ComponentKeys = keys
+	entry.State = ImageAttached
+
+	for _, component := range prepared {
+		indexEntry := l.componentIndex[component.Key]
+		if indexEntry == nil {
+			indexEntry = &componentIndexEntry{
+				Name: component.Name, Version: component.Version, License: component.License,
+				ImageIDs: []string{entry.ImageID},
+			}
+			l.componentIndex[component.Key] = indexEntry
+			l.stats.Components++
+		} else {
+			indexEntry.ImageIDs = insertSortedString(indexEntry.ImageIDs, entry.ImageID)
+		}
+		l.stats.ComponentLinks++
+	}
+
+	l.stats.PendingImages--
+	l.stats.AttachedImages++
+	l.stats.Attached++
+	l.revision++
+	entry.Revision = l.revision
+	entry.Generation = l.generation
+	l.stats.Generation = l.generation
+	l.stats.Revision = l.revision
+	return imageRecord(entry), nil
 }
 
-// DetachSBOM removes the SBOM of one attached image, drops its links from the
-// component index and advances the revision. Images without an SBOM are
-// rejected.
 func (l *ImageSBOMAttachLedger) DetachSBOM(imageID string) (ImageRecord, error) {
-	return ImageRecord{}, errNotImplemented
+	if imageID == "" {
+		return ImageRecord{}, ErrInvalidArgument
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	entry := l.images[imageID]
+	if entry == nil || entry.Removed {
+		return ImageRecord{}, ErrImageNotFound
+	}
+	if entry.State != ImageAttached || len(entry.ComponentKeys) == 0 {
+		return ImageRecord{}, ErrSBOMNotAttached
+	}
+
+	l.releaseImageLinksLocked(entry)
+	entry.ComponentKeys = nil
+	entry.State = ImagePending
+
+	l.stats.AttachedImages--
+	l.stats.PendingImages++
+	l.stats.Detached++
+	l.revision++
+	entry.Revision = l.revision
+	entry.Generation = l.generation
+	l.stats.Generation = l.generation
+	l.stats.Revision = l.revision
+	return imageRecord(entry), nil
 }
 
-// RemoveImage marks one live image as removed, drops its SBOM and links,
-// releases the component and image slots and leaves a tombstone until the
-// retention window is exhausted. Unknown and already removed images are
-// rejected.
 func (l *ImageSBOMAttachLedger) RemoveImage(imageID string) error {
-	return errNotImplemented
+	if imageID == "" {
+		return ErrInvalidArgument
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	entry := l.images[imageID]
+	if entry == nil || entry.Removed {
+		return ErrImageNotFound
+	}
+
+	wasAttached := entry.State == ImageAttached
+	if len(entry.ComponentKeys) > 0 {
+		l.releaseImageLinksLocked(entry)
+	}
+
+	repositoryImages, exists := l.repositoryIndex[entry.Repository]
+	if exists {
+		repositoryImages = removeSortedString(repositoryImages, entry.ImageID)
+		if len(repositoryImages) == 0 {
+			delete(l.repositoryIndex, entry.Repository)
+			l.stats.Repositories--
+		} else {
+			l.repositoryIndex[entry.Repository] = repositoryImages
+		}
+	}
+
+	entry.ComponentKeys = nil
+	entry.State = ImagePending
+	entry.Removed = true
+	entry.RemovedAt = l.generation
+
+	l.stats.Images--
+	if wasAttached {
+		l.stats.AttachedImages--
+	} else {
+		l.stats.PendingImages--
+	}
+	l.stats.RemovedImages++
+	l.revision++
+	entry.Revision = l.revision
+	entry.Generation = l.generation
+	l.stats.Generation = l.generation
+	l.stats.Revision = l.revision
+	return nil
 }
 
-// Image reports one live image without exposing the private record.
 func (l *ImageSBOMAttachLedger) Image(imageID string) (ImageRecord, bool) {
-	return ImageRecord{}, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	entry := l.images[imageID]
+	if entry == nil || entry.Removed {
+		return ImageRecord{}, false
+	}
+	return imageRecord(entry), true
 }
 
-// Images reports every live image ordered by identifier.
 func (l *ImageSBOMAttachLedger) Images() []ImageRecord {
-	return nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	records := make([]ImageRecord, 0, len(l.images))
+	for _, entry := range l.images {
+		if !entry.Removed {
+			records = append(records, imageRecord(entry))
+		}
+	}
+	sort.Slice(records, func(i, j int) bool { return records[i].ImageID < records[j].ImageID })
+	return records
 }
 
-// ImageCount reports how many live images the ledger holds.
 func (l *ImageSBOMAttachLedger) ImageCount() int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.stats.Images
 }
 
-// ImagesByRepository reports every live image of one repository ordered by
-// identifier through the repository index.
 func (l *ImageSBOMAttachLedger) ImagesByRepository(repository string) []ImageRecord {
-	return nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	imageIDs := l.repositoryIndex[repository]
+	records := make([]ImageRecord, 0, len(imageIDs))
+	for _, imageID := range imageIDs {
+		entry := l.images[imageID]
+		if entry != nil && !entry.Removed {
+			records = append(records, imageRecord(entry))
+		}
+	}
+	return records
 }
 
-// ImageCountByRepository reports how many live images one repository carries.
 func (l *ImageSBOMAttachLedger) ImageCountByRepository(repository string) int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.repositoryIndex[repository])
 }
 
-// RepositoryCount reports how many repositories have at least one live image.
 func (l *ImageSBOMAttachLedger) RepositoryCount() int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.repositoryIndex)
 }
 
-// ComponentsOfImage reports every component of one live attached image ordered
-// by name and version.
 func (l *ImageSBOMAttachLedger) ComponentsOfImage(imageID string) []ComponentRecord {
-	return nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	entry := l.images[imageID]
+	if entry == nil || entry.Removed {
+		return []ComponentRecord{}
+	}
+
+	records := make([]ComponentRecord, 0, len(entry.ComponentKeys))
+	for _, key := range entry.ComponentKeys {
+		component := l.componentIndex[key]
+		if component == nil {
+			continue
+		}
+		records = append(records, ComponentRecord{
+			Name: component.Name, Version: component.Version, License: component.License,
+			ImageCount: len(component.ImageIDs),
+		})
+	}
+	sort.Slice(records, func(i, j int) bool {
+		if records[i].Name != records[j].Name {
+			return records[i].Name < records[j].Name
+		}
+		return records[i].Version < records[j].Version
+	})
+	return records
 }
 
-// ImagesWithComponent reports every live image that includes one component
-// identity ordered by identifier through the component index.
 func (l *ImageSBOMAttachLedger) ImagesWithComponent(name, version string) []ImageRecord {
-	return nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	component := l.componentIndex[componentKey(name, version)]
+	if component == nil {
+		return []ImageRecord{}
+	}
+
+	records := make([]ImageRecord, 0, len(component.ImageIDs))
+	for _, imageID := range component.ImageIDs {
+		entry := l.images[imageID]
+		if entry != nil && !entry.Removed {
+			records = append(records, imageRecord(entry))
+		}
+	}
+	return records
 }
 
-// ComponentImageCount reports how many live images include one component
-// identity.
 func (l *ImageSBOMAttachLedger) ComponentImageCount(name, version string) int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	component := l.componentIndex[componentKey(name, version)]
+	if component == nil {
+		return 0
+	}
+	return len(component.ImageIDs)
 }
 
-// UniqueComponentCount reports how many distinct component identities the
-// index holds.
 func (l *ImageSBOMAttachLedger) UniqueComponentCount() int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.componentIndex)
 }
 
-// ComponentLinkCount reports how many live image to component links the ledger
-// holds.
 func (l *ImageSBOMAttachLedger) ComponentLinkCount() int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.stats.ComponentLinks
 }
 
-// RotateGeneration advances the ledger generation and returns the new value.
 func (l *ImageSBOMAttachLedger) RotateGeneration() uint64 {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.generation++
+	l.stats.Generation = l.generation
+	return l.generation
 }
 
-// Generation returns the current ledger generation.
 func (l *ImageSBOMAttachLedger) Generation() uint64 {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.generation
 }
 
-// Revision returns the ledger wide revision that records are stamped with.
 func (l *ImageSBOMAttachLedger) Revision() uint64 {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.revision
 }
 
-// Compact reclaims image tombstones whose retention window is exhausted and
-// rebuilds the repository and component indexes from the live records. Records
-// inside their window must not be touched.
 func (l *ImageSBOMAttachLedger) Compact() (CompactReport, error) {
-	return CompactReport{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	reclaimedImages := 0
+	for imageID, entry := range l.images {
+		if entry.Removed && l.generation-entry.RemovedAt > l.cfg.RetentionGenerations {
+			delete(l.images, imageID)
+			reclaimedImages++
+		}
+	}
+
+	l.stats.Compactions++
+	l.stats.ReclaimedImages += uint64(reclaimedImages)
+	report := CompactReport{
+		ReclaimedImages:       reclaimedImages,
+		RemainingImages:       l.stats.Images,
+		RemainingRepositories: l.stats.Repositories,
+		RemainingComponents:   l.stats.Components,
+		Generation:            l.generation,
+	}
+	l.lastCompaction = report
+	return report, nil
 }
 
-// LastCompaction reports the outcome of the latest compaction pass.
 func (l *ImageSBOMAttachLedger) LastCompaction() CompactReport {
-	return CompactReport{}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lastCompaction
 }
 
-// Stats reports the counters of the ledger.
 func (l *ImageSBOMAttachLedger) Stats() Stats {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.stats
 }
 
-// Snapshot exports the whole ledger as opaque bytes.
 func (l *ImageSBOMAttachLedger) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	snapshot := sbomAttachSnapshot{
+		Format: sbomSnapshotFormat, Version: sbomSnapshotVersion, Config: l.cfg,
+		Generation: l.generation, Revision: l.revision, Stats: l.stats, LastCompaction: l.lastCompaction,
+		Images:     make([]imageEntry, 0, len(l.images)),
+		Components: make([]componentIndexEntry, 0, len(l.componentIndex)),
+	}
+	for _, entry := range l.images {
+		snapshot.Images = append(snapshot.Images, *entry)
+	}
+	sort.Slice(snapshot.Images, func(i, j int) bool {
+		return snapshot.Images[i].ImageID < snapshot.Images[j].ImageID
+	})
+	for _, component := range l.componentIndex {
+		snapshot.Components = append(snapshot.Components, *component)
+	}
+	sort.Slice(snapshot.Components, func(i, j int) bool {
+		if snapshot.Components[i].Name != snapshot.Components[j].Name {
+			return snapshot.Components[i].Name < snapshot.Components[j].Name
+		}
+		return snapshot.Components[i].Version < snapshot.Components[j].Version
+	})
+
+	data, err := json.Marshal(snapshot)
+	if err != nil {
+		return nil, ErrBadSnapshot
+	}
+	return data, nil
 }
 
-// Restore replaces the whole ledger with an opaque snapshot. A malformed,
-// truncated or empty snapshot is rejected as a whole; the current images,
-// component index, repository index, revision, generation and counters stay
-// untouched.
 func (l *ImageSBOMAttachLedger) Restore(data []byte) error {
-	return errNotImplemented
+	next, err := decodeSnapshot(data)
+	if err != nil {
+		return err
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cfg = next.cfg
+	l.generation = next.generation
+	l.revision = next.revision
+	l.images = next.images
+	l.componentIndex = next.componentIndex
+	l.repositoryIndex = next.repositoryIndex
+	l.stats = next.stats
+	l.lastCompaction = next.lastCompaction
+	return nil
 }
 
-// validConfig reports whether the bounds are usable.
+func (l *ImageSBOMAttachLedger) releaseImageLinksLocked(entry *imageEntry) {
+	for _, key := range entry.ComponentKeys {
+		component := l.componentIndex[key]
+		if component != nil {
+			component.ImageIDs = removeSortedString(component.ImageIDs, entry.ImageID)
+			if len(component.ImageIDs) == 0 {
+				delete(l.componentIndex, key)
+				l.stats.Components--
+			}
+		}
+		l.stats.ComponentLinks--
+	}
+}
+
+func decodeSnapshot(data []byte) (*ImageSBOMAttachLedger, error) {
+	if len(data) == 0 {
+		return nil, ErrBadSnapshot
+	}
+
+	var snapshot sbomAttachSnapshot
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		return nil, ErrBadSnapshot
+	}
+	if snapshot.Format != sbomSnapshotFormat || snapshot.Version != sbomSnapshotVersion {
+		return nil, ErrBadSnapshot
+	}
+	if !validConfig(snapshot.Config) || snapshot.Generation == 0 {
+		return nil, ErrBadSnapshot
+	}
+	if snapshot.Stats.Generation != snapshot.Generation || snapshot.Stats.Revision != snapshot.Revision {
+		return nil, ErrBadSnapshot
+	}
+	if snapshot.Stats.Images < 0 || snapshot.Stats.PendingImages < 0 ||
+		snapshot.Stats.AttachedImages < 0 || snapshot.Stats.Repositories < 0 ||
+		snapshot.Stats.Components < 0 || snapshot.Stats.ComponentLinks < 0 {
+		return nil, ErrBadSnapshot
+	}
+
+	images := make(map[string]*imageEntry, len(snapshot.Images))
+	liveImageIDs := make([]string, 0, len(snapshot.Images))
+	pendingImages := 0
+	attachedImages := 0
+	tombstones := 0
+
+	for index := range snapshot.Images {
+		entry := snapshot.Images[index]
+		if entry.ImageID == "" || entry.Repository == "" || entry.Digest == "" {
+			return nil, ErrBadSnapshot
+		}
+		if _, exists := images[entry.ImageID]; exists {
+			return nil, ErrBadSnapshot
+		}
+		if entry.Generation == 0 || entry.Generation > snapshot.Generation || entry.Revision > snapshot.Revision {
+			return nil, ErrBadSnapshot
+		}
+
+		keys := make(map[string]struct{}, len(entry.ComponentKeys))
+		for _, key := range entry.ComponentKeys {
+			if key == "" {
+				return nil, ErrBadSnapshot
+			}
+			if _, duplicate := keys[key]; duplicate {
+				return nil, ErrBadSnapshot
+			}
+			keys[key] = struct{}{}
+		}
+
+		if entry.Removed {
+			tombstones++
+			if len(entry.ComponentKeys) != 0 || entry.RemovedAt == 0 || entry.RemovedAt > snapshot.Generation {
+				return nil, ErrBadSnapshot
+			}
+			if entry.State != ImagePending && entry.State != ImageAttached {
+				return nil, ErrBadSnapshot
+			}
+		} else {
+			if entry.RemovedAt != 0 {
+				return nil, ErrBadSnapshot
+			}
+			switch entry.State {
+			case ImagePending:
+				if len(entry.ComponentKeys) != 0 {
+					return nil, ErrBadSnapshot
+				}
+				pendingImages++
+			case ImageAttached:
+				if len(entry.ComponentKeys) == 0 || len(entry.ComponentKeys) > snapshot.Config.MaxComponentsPerImage {
+					return nil, ErrBadSnapshot
+				}
+				attachedImages++
+			default:
+				return nil, ErrBadSnapshot
+			}
+			liveImageIDs = append(liveImageIDs, entry.ImageID)
+		}
+
+		copiedEntry := entry
+		images[entry.ImageID] = &copiedEntry
+	}
+
+	if len(liveImageIDs) > snapshot.Config.MaxImages {
+		return nil, ErrBadSnapshot
+	}
+
+	sort.Strings(liveImageIDs)
+	repositories := make(map[string][]string)
+	for _, imageID := range liveImageIDs {
+		entry := images[imageID]
+		repositories[entry.Repository] = append(repositories[entry.Repository], entry.ImageID)
+	}
+
+	components := make(map[string]*componentIndexEntry, len(snapshot.Components))
+	componentLinks := 0
+	for index := range snapshot.Components {
+		component := snapshot.Components[index]
+		if component.Name == "" || component.Version == "" || component.License == "" {
+			return nil, ErrBadSnapshot
+		}
+		key := componentKey(component.Name, component.Version)
+		if _, exists := components[key]; exists {
+			return nil, ErrBadSnapshot
+		}
+
+		imageIDs := append([]string(nil), component.ImageIDs...)
+		sort.Strings(imageIDs)
+		if len(imageIDs) == 0 {
+			return nil, ErrBadSnapshot
+		}
+		for imageIndex, imageID := range imageIDs {
+			if imageID == "" || (imageIndex > 0 && imageIDs[imageIndex-1] == imageID) {
+				return nil, ErrBadSnapshot
+			}
+			image := images[imageID]
+			if image == nil || image.Removed || !containsString(image.ComponentKeys, key) {
+				return nil, ErrBadSnapshot
+			}
+		}
+
+		component.ImageIDs = imageIDs
+		copiedComponent := component
+		components[key] = &copiedComponent
+		componentLinks += len(imageIDs)
+	}
+
+	imageLinks := 0
+	for _, imageID := range liveImageIDs {
+		entry := images[imageID]
+		if entry.State != ImageAttached {
+			continue
+		}
+		imageLinks += len(entry.ComponentKeys)
+		for _, key := range entry.ComponentKeys {
+			component := components[key]
+			if component == nil || !containsSortedString(component.ImageIDs, entry.ImageID) {
+				return nil, ErrBadSnapshot
+			}
+		}
+	}
+	if imageLinks != componentLinks || len(components) > snapshot.Config.MaxUniqueComponents || componentLinks > snapshot.Config.MaxComponentLinks {
+		return nil, ErrBadSnapshot
+	}
+
+	if snapshot.Stats.Images != len(liveImageIDs) ||
+		snapshot.Stats.PendingImages != pendingImages ||
+		snapshot.Stats.AttachedImages != attachedImages ||
+		snapshot.Stats.Repositories != len(repositories) ||
+		snapshot.Stats.Components != len(components) ||
+		snapshot.Stats.ComponentLinks != componentLinks {
+		return nil, ErrBadSnapshot
+	}
+	if snapshot.Stats.RegisteredImages < uint64(len(images)) ||
+		snapshot.Stats.RemovedImages < uint64(tombstones) ||
+		snapshot.Stats.Attached < uint64(attachedImages) {
+		return nil, ErrBadSnapshot
+	}
+
+	stats := snapshot.Stats
+	stats.Generation = snapshot.Generation
+	stats.Revision = snapshot.Revision
+	return &ImageSBOMAttachLedger{
+		cfg: snapshot.Config, generation: snapshot.Generation, revision: snapshot.Revision,
+		images: images, componentIndex: components, repositoryIndex: repositories,
+		stats: stats, lastCompaction: snapshot.LastCompaction,
+	}, nil
+}
+
 func validConfig(cfg Config) bool {
 	return cfg.MaxImages > 0 &&
 		cfg.MaxComponentsPerImage > 0 &&
@@ -340,77 +817,50 @@ func validConfig(cfg Config) bool {
 		cfg.RetentionGenerations > 0
 }
 
-// imageRecord renders the externally visible view of one image.
 func imageRecord(entry *imageEntry) ImageRecord {
 	return ImageRecord{
-		ImageID:        entry.ImageID,
-		Repository:     entry.Repository,
-		Digest:         entry.Digest,
-		State:          entry.State,
-		ComponentCount: len(entry.ComponentKeys),
-		Revision:       entry.Revision,
-		Generation:     entry.Generation,
+		ImageID: entry.ImageID, Repository: entry.Repository, Digest: entry.Digest,
+		State: entry.State, ComponentCount: len(entry.ComponentKeys),
+		Revision: entry.Revision, Generation: entry.Generation,
 	}
 }
 
-// componentKey renders the internal identity of one component.
 func componentKey(name, version string) string {
 	return name + "\x00" + version
 }
 
-// splitComponentKey reverses componentKey.
-func splitComponentKey(key string) (string, string) {
-	for index := 0; index < len(key); index++ {
-		if key[index] == '\x00' {
-			return key[:index], key[index+1:]
+func insertSortedString(values []string, value string) []string {
+	index := sort.SearchStrings(values, value)
+	if index < len(values) && values[index] == value {
+		return values
+	}
+	values = append(values, "")
+	copy(values[index+1:], values[index:])
+	values[index] = value
+	return values
+}
+
+func removeSortedString(values []string, value string) []string {
+	index := sort.SearchStrings(values, value)
+	if index >= len(values) || values[index] != value {
+		return values
+	}
+	copy(values[index:], values[index+1:])
+	last := len(values) - 1
+	values[last] = ""
+	return values[:last]
+}
+
+func containsSortedString(values []string, target string) bool {
+	index := sort.SearchStrings(values, target)
+	return index < len(values) && values[index] == target
+}
+
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
 		}
 	}
-	return key, ""
-}
-
-// insertSortedComponentKey inserts one component key into a sorted slice.
-func insertSortedComponentKey(keys []string, target string) []string {
-	position := sort.SearchStrings(keys, target)
-	if position < len(keys) && keys[position] == target {
-		return keys
-	}
-	keys = append(keys, "")
-	copy(keys[position+1:], keys[position:])
-	keys[position] = target
-	return keys
-}
-
-// removeSortedComponentKey removes one component key from a sorted slice.
-func removeSortedComponentKey(keys []string, target string) []string {
-	position := sort.SearchStrings(keys, target)
-	if position >= len(keys) || keys[position] != target {
-		return keys
-	}
-	return append(keys[:position], keys[position+1:]...)
-}
-
-// insertSortedID inserts one identifier into a sorted identifier slice.
-func insertSortedID(ids []string, target string) []string {
-	position := sort.SearchStrings(ids, target)
-	if position < len(ids) && ids[position] == target {
-		return ids
-	}
-	ids = append(ids, "")
-	copy(ids[position+1:], ids[position:])
-	ids[position] = target
-	return ids
-}
-
-// removeSortedID removes one identifier from a sorted identifier slice.
-func removeSortedID(ids []string, target string) []string {
-	position := sort.SearchStrings(ids, target)
-	if position >= len(ids) || ids[position] != target {
-		return ids
-	}
-	return append(ids[:position], ids[position+1:]...)
-}
-
-// marshalSBOMAttachSnapshot encodes a snapshot.
-func marshalSBOMAttachSnapshot(snap sbomAttachSnapshot) ([]byte, error) {
-	return json.Marshal(snap)
+	return false
 }
