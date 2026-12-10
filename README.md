@@ -2,7 +2,7 @@
 
 - 模块路径：`gsb/batch67-go-security-waf-rule-cache`
 - 包名：`task`
-- 实现文件：`waf_rule_cache.go`
+- 实现文件：`waf_rule_cache.go`、`waf_index.go`、`waf_snapshot.go`
 - 核心类型：`WAFRuleCache`
 - 用例目录：`tests/`
 
