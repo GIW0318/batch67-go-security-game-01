@@ -448,6 +448,7 @@ func TestSweepEvictsExpiredHousesWithinBudget(t *testing.T) {
 	cfg.MaxHouses = 100
 	cfg.LeaseWindow = 1
 	cfg.SweepBudget = 16
+	cfg.MaxPiecesPerKind = 40
 	index := impl.NewHousingFurnitureIndex(cfg)
 	for i := 0; i < 40; i++ {
 		houseID := fmt.Sprintf("house-%02d", i)
