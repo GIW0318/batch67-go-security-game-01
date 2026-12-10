@@ -10,10 +10,6 @@ import (
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
-
 // Errors reported by the integrity chain.
 var (
 	ErrInvalidArgument    = errors.New("invalid argument")
@@ -39,15 +35,9 @@ const (
 
 // Config bounds one integrity chain.
 type Config struct {
-	// MaxShards caps the number of live shards. An archived shard releases its
-	// slot immediately while its tombstone stays on the books.
-	MaxShards int
-	// MaxEntriesPerShard caps how many entries one shard may append.
-	MaxEntriesPerShard int
-	// MaxEntries caps the total number of live entries across every shard.
-	MaxEntries int
-	// RetentionGenerations is how many generations an archived shard stays
-	// authoritative before it may be reclaimed.
+	MaxShards            int
+	MaxEntriesPerShard   int
+	MaxEntries           int
 	RetentionGenerations uint64
 }
 
@@ -66,8 +56,7 @@ type EntrySpec struct {
 	Payload string
 }
 
-// ShardRecord is the externally visible state of one shard. It carries the
-// identifiers, the lifecycle state, the entry count and the chain head only.
+// ShardRecord is the externally visible state of one shard.
 type ShardRecord struct {
 	ShardID     string
 	Tenant      string
@@ -79,8 +68,7 @@ type ShardRecord struct {
 	Generation  uint64
 }
 
-// EntryRecord is the externally visible state of one audit entry. It carries
-// the identifier, its position, the payload and the digest only.
+// EntryRecord is the externally visible state of one audit entry.
 type EntryRecord struct {
 	EntryID    string
 	ShardID    string
@@ -118,19 +106,18 @@ type Stats struct {
 	Revision        uint64
 }
 
-// AuditIntegrityChain keeps the shard table, the per-shard entry chains, the
-// entry identifier index and the tenant shard index coupled through one
-// revision, one generation and one set of capacity budgets. A tenant listing
-// resolves through the tenant index instead of walking every shard.
+// AuditIntegrityChain keeps the shard table, per-shard entry chains, entry
+// identifier index and tenant shard index coupled through one revision, one
+// generation and one set of capacity budgets.
 type AuditIntegrityChain struct {
 	cfg            Config
-	mu             sync.Mutex
+	mu             sync.RWMutex
 	generation     uint64
 	revision       uint64
 	shards         map[string]*shardEntry
 	entries        map[string]*entryEntry
 	shardEntries   map[string][]*entryEntry
-	tenantIndex    map[string][]string
+	tenantIndex    map[string][]*shardEntry
 	stats          Stats
 	lastCompaction CompactReport
 }
@@ -178,8 +165,21 @@ type integrityChainSnapshot struct {
 	LastCompaction CompactReport
 }
 
-// NewAuditIntegrityChain builds an empty integrity chain with the given
-// bounds.
+// restoredChain contains fully rebuilt indexes that can replace a live chain
+// only after the snapshot has passed validation.
+type restoredChain struct {
+	cfg            Config
+	generation     uint64
+	revision       uint64
+	shards         map[string]*shardEntry
+	entries        map[string]*entryEntry
+	shardEntries   map[string][]*entryEntry
+	tenantIndex    map[string][]*shardEntry
+	stats          Stats
+	lastCompaction CompactReport
+}
+
+// NewAuditIntegrityChain builds an empty integrity chain with the given bounds.
 func NewAuditIntegrityChain(cfg Config) *AuditIntegrityChain {
 	return &AuditIntegrityChain{
 		cfg:          cfg,
@@ -187,171 +187,761 @@ func NewAuditIntegrityChain(cfg Config) *AuditIntegrityChain {
 		shards:       make(map[string]*shardEntry),
 		entries:      make(map[string]*entryEntry),
 		shardEntries: make(map[string][]*entryEntry),
-		tenantIndex:  make(map[string][]string),
+		tenantIndex:  make(map[string][]*shardEntry),
+		stats: Stats{
+			Generation: 1,
+		},
 	}
 }
 
 // Config returns the bounds the chain was built with.
 func (c *AuditIntegrityChain) Config() Config {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.cfg
 }
 
 // Configure replaces the bounds of the chain. A degenerate configuration is
-// rejected without changing the chain or its existing records. A new bound
-// below the current usage never evicts a record.
+// rejected without changing the chain or its existing records.
 func (c *AuditIntegrityChain) Configure(cfg Config) error {
-	return errNotImplemented
+	if !validConfig(cfg) {
+		return ErrInvalidArgument
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cfg = cfg
+	return nil
 }
 
 // CreateShard installs one open shard at the current generation and inserts it
-// into the tenant index. Empty identifiers, a duplicate shard identifier and a
-// full shard table are rejected; a rejected shard changes nothing.
+// into the tenant index.
 func (c *AuditIntegrityChain) CreateShard(spec ShardSpec) (ShardRecord, error) {
-	return ShardRecord{}, errNotImplemented
+	if spec.ShardID == "" || spec.Tenant == "" || spec.Description == "" {
+		return ShardRecord{}, ErrInvalidArgument
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if _, exists := c.shards[spec.ShardID]; exists {
+		return ShardRecord{}, ErrShardExists
+	}
+	if c.stats.Shards >= c.cfg.MaxShards {
+		return ShardRecord{}, ErrShardCapacity
+	}
+
+	revision := c.advanceRevisionLocked()
+	shard := &shardEntry{
+		ShardID:     spec.ShardID,
+		Tenant:      spec.Tenant,
+		Description: spec.Description,
+		State:       ShardOpen,
+		Revision:    revision,
+		Generation:  c.generation,
+	}
+
+	c.shards[spec.ShardID] = shard
+	c.tenantIndex[spec.Tenant] = insertTenantShard(c.tenantIndex[spec.Tenant], shard)
+	c.stats.Created++
+	c.stats.Shards++
+	c.stats.OpenShards++
+	c.stats.Tenants = len(c.tenantIndex)
+
+	return shardRecord(shard), nil
 }
 
-// AppendEntry appends one entry to one open shard at the next sequence,
-// advances the shard head and inserts the entry into the identifier index.
-// Empty fields, an unknown, sealed or archived shard, a duplicate entry
-// identifier, a full entry table and an exhausted per-shard entry budget are
-// rejected.
+// AppendEntry appends one entry to one open shard at the next sequence and
+// advances the shard head and global revision in the same critical section.
 func (c *AuditIntegrityChain) AppendEntry(spec EntrySpec) (EntryRecord, error) {
-	return EntryRecord{}, errNotImplemented
+	if spec.EntryID == "" || spec.ShardID == "" || spec.Kind == "" || spec.Payload == "" {
+		return EntryRecord{}, ErrInvalidArgument
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	shard, exists := c.shards[spec.ShardID]
+	if !exists {
+		return EntryRecord{}, ErrShardNotFound
+	}
+	switch shard.State {
+	case ShardArchived:
+		return EntryRecord{}, ErrShardArchived
+	case ShardSealed:
+		return EntryRecord{}, ErrShardSealed
+	case ShardOpen:
+	default:
+		return EntryRecord{}, ErrInvalidArgument
+	}
+
+	if _, exists := c.entries[spec.EntryID]; exists {
+		return EntryRecord{}, ErrEntryExists
+	}
+	shardCapacityReached := shard.EntryCount >= c.cfg.MaxEntriesPerShard
+	globalCapacityReached := c.stats.Entries >= c.cfg.MaxEntries
+	if shardCapacityReached && globalCapacityReached {
+		return EntryRecord{}, &entryCapacityConflictError{
+			shardLimit:  true,
+			globalLimit: true,
+		}
+	}
+	if shardCapacityReached {
+		return EntryRecord{}, ErrShardEntryCapacity
+	}
+	if globalCapacityReached {
+		return EntryRecord{}, ErrEntryCapacity
+	}
+
+	sequence := uint64(shard.EntryCount + 1)
+	revision := c.advanceRevisionLocked()
+	digest := chainDigest(
+		shard.HeadDigest,
+		shard.ShardID,
+		shard.Tenant,
+		spec.EntryID,
+		sequence,
+		spec.Kind,
+		spec.Payload,
+	)
+	entry := &entryEntry{
+		EntryID:    spec.EntryID,
+		ShardID:    shard.ShardID,
+		Tenant:     shard.Tenant,
+		Sequence:   sequence,
+		Kind:       spec.Kind,
+		Payload:    spec.Payload,
+		Digest:     digest,
+		Revision:   revision,
+		Generation: c.generation,
+	}
+
+	c.entries[entry.EntryID] = entry
+	c.shardEntries[shard.ShardID] = append(c.shardEntries[shard.ShardID], entry)
+	shard.HeadDigest = digest
+	shard.EntryCount++
+	shard.Revision = revision
+	c.stats.Appends++
+	c.stats.Entries++
+
+	return entryRecord(entry), nil
 }
 
-// SealShard turns one open shard into the sealed state, freezes its head and
-// advances the revision in the same critical section. Sealing the same shard
-// concurrently must produce exactly one success; later arrivals return
-// ErrShardSealed without changing counters. Unknown and archived shards are
-// rejected.
+// SealShard atomically freezes one open shard. The state transition and the
+// single revision/counter increment happen under one mutex, so concurrent
+// callers serialize and only the first seal succeeds.
 func (c *AuditIntegrityChain) SealShard(shardID string) (ShardRecord, error) {
-	return ShardRecord{}, errNotImplemented
+	if shardID == "" {
+		return ShardRecord{}, ErrInvalidArgument
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	shard, exists := c.shards[shardID]
+	if !exists {
+		return ShardRecord{}, ErrShardNotFound
+	}
+	switch shard.State {
+	case ShardArchived:
+		return ShardRecord{}, ErrShardArchived
+	case ShardSealed:
+		return ShardRecord{}, ErrShardSealed
+	case ShardOpen:
+	default:
+		return ShardRecord{}, ErrInvalidArgument
+	}
+
+	revision := c.advanceRevisionLocked()
+	shard.State = ShardSealed
+	shard.SealedHead = shard.HeadDigest
+	shard.SealedSequence = uint64(shard.EntryCount)
+	shard.Revision = revision
+	c.stats.Seals++
+	c.stats.OpenShards--
+	c.stats.SealedShards++
+
+	return shardRecord(shard), nil
 }
 
-// ArchiveShard turns one sealed shard into an archived tombstone, releases its
-// entries and the shard slot, removes it from the tenant index and keeps the
-// sealed head proof until the retention window is exhausted. Open, archived
-// and unknown shards are rejected.
+// ArchiveShard releases the live entries and shard slot while retaining the
+// sealed head as an archived tombstone.
 func (c *AuditIntegrityChain) ArchiveShard(shardID string) (ShardRecord, error) {
-	return ShardRecord{}, errNotImplemented
+	if shardID == "" {
+		return ShardRecord{}, ErrInvalidArgument
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	shard, exists := c.shards[shardID]
+	if !exists {
+		return ShardRecord{}, ErrShardNotFound
+	}
+	switch shard.State {
+	case ShardArchived:
+		return ShardRecord{}, ErrShardArchived
+	case ShardOpen:
+		return ShardRecord{}, ErrShardNotSealed
+	case ShardSealed:
+	default:
+		return ShardRecord{}, ErrInvalidArgument
+	}
+
+	chain := c.shardEntries[shardID]
+	for _, entry := range chain {
+		delete(c.entries, entry.EntryID)
+	}
+	delete(c.shardEntries, shardID)
+	c.stats.Entries -= len(chain)
+
+	tenantShards := removeTenantShard(c.tenantIndex[shard.Tenant], shardID)
+	if len(tenantShards) == 0 {
+		delete(c.tenantIndex, shard.Tenant)
+	} else {
+		c.tenantIndex[shard.Tenant] = tenantShards
+	}
+
+	revision := c.advanceRevisionLocked()
+	shard.State = ShardArchived
+	shard.Removed = true
+	shard.RemovedAt = c.generation
+	shard.Revision = revision
+	if shard.SealedHead == "" {
+		shard.SealedHead = shard.HeadDigest
+	}
+
+	c.stats.Archived++
+	c.stats.Shards--
+	c.stats.SealedShards--
+	c.stats.Tenants = len(c.tenantIndex)
+
+	return shardRecord(shard), nil
 }
 
 // Shard reports one live shard without exposing the private record.
 func (c *AuditIntegrityChain) Shard(shardID string) (ShardRecord, bool) {
-	return ShardRecord{}, false
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	shard, ok := c.shards[shardID]
+	if !ok || shard.State == ShardArchived {
+		return ShardRecord{}, false
+	}
+	return shardRecord(shard), true
 }
 
 // Shards reports every live shard ordered by identifier.
 func (c *AuditIntegrityChain) Shards() []ShardRecord {
-	return nil
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	records := make([]ShardRecord, 0, len(c.shards))
+	for _, shard := range c.shards {
+		if shard.State != ShardArchived {
+			records = append(records, shardRecord(shard))
+		}
+	}
+	sort.Slice(records, func(i, j int) bool {
+		return records[i].ShardID < records[j].ShardID
+	})
+	return records
 }
 
-// ShardsByTenant reports every live shard of one tenant ordered by identifier
-// through the tenant index.
+// ShardsByTenant resolves the sorted tenant index and touches only shards in
+// that tenant's index.
 func (c *AuditIntegrityChain) ShardsByTenant(tenant string) []ShardRecord {
-	return nil
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	indexedShards := c.tenantIndex[tenant]
+	records := make([]ShardRecord, 0, len(indexedShards))
+	for _, shard := range indexedShards {
+		records = append(records, shardRecord(shard))
+	}
+	return records
 }
 
 // ShardCount reports how many live shards the chain holds.
 func (c *AuditIntegrityChain) ShardCount() int {
-	return 0
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.stats.Shards
 }
 
 // ShardCountByTenant reports how many live shards one tenant carries.
 func (c *AuditIntegrityChain) ShardCountByTenant(tenant string) int {
-	return 0
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.tenantIndex[tenant])
 }
 
 // TenantCount reports how many tenants have at least one live shard.
 func (c *AuditIntegrityChain) TenantCount() int {
-	return 0
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.tenantIndex)
 }
 
 // OpenShardCount reports how many live shards are still open.
 func (c *AuditIntegrityChain) OpenShardCount() int {
-	return 0
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.stats.OpenShards
 }
 
 // SealedShardCount reports how many live shards are sealed.
 func (c *AuditIntegrityChain) SealedShardCount() int {
-	return 0
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.stats.SealedShards
 }
 
 // Entry reports one live audit entry without exposing the private record.
 func (c *AuditIntegrityChain) Entry(entryID string) (EntryRecord, bool) {
-	return EntryRecord{}, false
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	entry, ok := c.entries[entryID]
+	if !ok {
+		return EntryRecord{}, false
+	}
+	return entryRecord(entry), true
 }
 
 // Entries reports every live entry of one shard ordered by sequence.
 func (c *AuditIntegrityChain) Entries(shardID string) []EntryRecord {
-	return nil
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	chain := c.shardEntries[shardID]
+	records := make([]EntryRecord, 0, len(chain))
+	for _, entry := range chain {
+		records = append(records, entryRecord(entry))
+	}
+	return records
 }
 
 // EntryCount reports how many live entries the chain holds.
 func (c *AuditIntegrityChain) EntryCount() int {
-	return 0
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.stats.Entries
 }
 
 // EntryCountByShard reports how many live entries one shard carries.
 func (c *AuditIntegrityChain) EntryCountByShard(shardID string) int {
-	return 0
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.shardEntries[shardID])
 }
 
 // HeadDigest reports the frozen head of a sealed shard or the current head of
 // an open shard.
 func (c *AuditIntegrityChain) HeadDigest(shardID string) (string, bool) {
-	return "", false
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	shard, ok := c.shards[shardID]
+	if !ok || shard.State == ShardArchived {
+		return "", false
+	}
+	if shard.State == ShardSealed {
+		return shard.SealedHead, true
+	}
+	return shard.HeadDigest, true
 }
 
-// VerifyShard recomputes the entry chain of one live shard and reports whether
-// every digest and the shard head still match. Open and sealed shards can be
-// verified; archived and unknown shards are rejected.
+// VerifyShard recomputes the entry chain of one live shard and checks the
+// stored head.
 func (c *AuditIntegrityChain) VerifyShard(shardID string) (bool, error) {
-	return false, errNotImplemented
+	if shardID == "" {
+		return false, ErrInvalidArgument
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	shard, ok := c.shards[shardID]
+	if !ok {
+		return false, ErrShardNotFound
+	}
+	if shard.State == ShardArchived {
+		return false, ErrShardArchived
+	}
+
+	chain := c.shardEntries[shardID]
+	if len(chain) != shard.EntryCount {
+		return false, nil
+	}
+
+	previousDigest := ""
+	for position, entry := range chain {
+		if entry.Sequence != uint64(position+1) {
+			return false, nil
+		}
+		expectedDigest := chainDigest(
+			previousDigest,
+			entry.ShardID,
+			entry.Tenant,
+			entry.EntryID,
+			entry.Sequence,
+			entry.Kind,
+			entry.Payload,
+		)
+		if expectedDigest != entry.Digest {
+			return false, nil
+		}
+		previousDigest = entry.Digest
+	}
+
+	if shard.HeadDigest != previousDigest {
+		return false, nil
+	}
+	if shard.State == ShardSealed && shard.SealedHead != previousDigest {
+		return false, nil
+	}
+	return true, nil
 }
 
 // RotateGeneration advances the chain generation and returns the new value.
 func (c *AuditIntegrityChain) RotateGeneration() uint64 {
-	return 0
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.generation++
+	c.stats.Generation = c.generation
+	return c.generation
 }
 
 // Generation returns the current chain generation.
 func (c *AuditIntegrityChain) Generation() uint64 {
-	return 0
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.generation
 }
 
 // Revision returns the chain wide revision that records are stamped with.
 func (c *AuditIntegrityChain) Revision() uint64 {
-	return 0
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.revision
 }
 
-// Compact reclaims archived shard tombstones whose retention window is
-// exhausted and rebuilds the tenant index from the live shards. Records inside
-// their window must not be touched.
+// Compact reclaims expired archived tombstones and rebuilds the tenant index
+// from the remaining live shards.
 func (c *AuditIntegrityChain) Compact() (CompactReport, error) {
-	return CompactReport{}, errNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	report := CompactReport{Generation: c.generation}
+	retention := uint64(c.cfg.RetentionGenerations)
+
+	for shardID, shard := range c.shards {
+		if shard.State != ShardArchived {
+			continue
+		}
+		age := c.generation - shard.RemovedAt
+		if age > retention {
+			delete(c.shards, shardID)
+			report.ReclaimedShards++
+			c.stats.ReclaimedShards++
+		}
+	}
+
+	tenantIndex := make(map[string][]*shardEntry)
+	for _, shard := range c.shards {
+		if shard.State == ShardArchived {
+			continue
+		}
+		tenantIndex[shard.Tenant] = insertTenantShard(tenantIndex[shard.Tenant], shard)
+	}
+	c.tenantIndex = tenantIndex
+
+	c.stats.Compactions++
+	c.stats.Tenants = len(tenantIndex)
+	report.RemainingShards = c.stats.Shards
+	report.RemainingTenants = len(tenantIndex)
+	c.lastCompaction = report
+
+	return report, nil
 }
 
 // LastCompaction reports the outcome of the latest compaction pass.
 func (c *AuditIntegrityChain) LastCompaction() CompactReport {
-	return CompactReport{}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.lastCompaction
 }
 
 // Stats reports the counters of the chain.
 func (c *AuditIntegrityChain) Stats() Stats {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.stats
 }
 
-// Snapshot exports the whole chain as opaque bytes.
+// Snapshot exports a consistent JSON representation of the whole chain.
 func (c *AuditIntegrityChain) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	snapshot := integrityChainSnapshot{
+		Config:         c.cfg,
+		Generation:     c.generation,
+		Revision:       c.revision,
+		Shards:         make([]shardEntry, 0, len(c.shards)),
+		Entries:        make([]entryEntry, 0, len(c.entries)),
+		Stats:          c.stats,
+		LastCompaction: c.lastCompaction,
+	}
+	snapshot.Stats.Generation = c.generation
+	snapshot.Stats.Revision = c.revision
+
+	for _, shard := range c.shards {
+		snapshot.Shards = append(snapshot.Shards, *shard)
+	}
+	sort.Slice(snapshot.Shards, func(i, j int) bool {
+		return snapshot.Shards[i].ShardID < snapshot.Shards[j].ShardID
+	})
+
+	for _, entry := range c.entries {
+		snapshot.Entries = append(snapshot.Entries, *entry)
+	}
+	sort.Slice(snapshot.Entries, func(i, j int) bool {
+		if snapshot.Entries[i].ShardID != snapshot.Entries[j].ShardID {
+			return snapshot.Entries[i].ShardID < snapshot.Entries[j].ShardID
+		}
+		return snapshot.Entries[i].Sequence < snapshot.Entries[j].Sequence
+	})
+
+	return marshalIntegrityChainSnapshot(snapshot)
 }
 
-// Restore replaces the whole chain with an opaque snapshot. A malformed,
-// truncated or empty snapshot is rejected as a whole; the current shards,
-// entries, indexes, revision, generation and counters stay untouched.
+// Restore validates and rebuilds a snapshot before atomically replacing the
+// current chain. A rejected snapshot leaves the current chain untouched.
 func (c *AuditIntegrityChain) Restore(data []byte) error {
-	return errNotImplemented
+	snapshot, err := parseIntegrityChainSnapshot(data)
+	if err != nil {
+		return err
+	}
+	restored, err := buildRestoredChain(snapshot)
+	if err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.cfg = restored.cfg
+	c.generation = restored.generation
+	c.revision = restored.revision
+	c.shards = restored.shards
+	c.entries = restored.entries
+	c.shardEntries = restored.shardEntries
+	c.tenantIndex = restored.tenantIndex
+	c.stats = restored.stats
+	c.lastCompaction = restored.lastCompaction
+	return nil
+}
+
+func (c *AuditIntegrityChain) advanceRevisionLocked() uint64 {
+	c.revision++
+	c.stats.Revision = c.revision
+	return c.revision
+}
+
+func parseIntegrityChainSnapshot(data []byte) (*integrityChainSnapshot, error) {
+	if len(data) == 0 {
+		return nil, ErrBadSnapshot
+	}
+	var snapshot integrityChainSnapshot
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrBadSnapshot, err)
+	}
+	return &snapshot, nil
+}
+
+func buildRestoredChain(snapshot *integrityChainSnapshot) (*restoredChain, error) {
+	if !validConfig(snapshot.Config) || snapshot.Generation == 0 {
+		return nil, ErrBadSnapshot
+	}
+	if snapshot.Stats.Generation != snapshot.Generation || snapshot.Stats.Revision != snapshot.Revision {
+		return nil, ErrBadSnapshot
+	}
+
+	shards := make(map[string]*shardEntry, len(snapshot.Shards))
+	for index := range snapshot.Shards {
+		shard := snapshot.Shards[index]
+		if shard.ShardID == "" || shard.Tenant == "" || shard.Description == "" {
+			return nil, ErrBadSnapshot
+		}
+		switch shard.State {
+		case ShardOpen, ShardSealed, ShardArchived:
+		default:
+			return nil, ErrBadSnapshot
+		}
+		if shard.Generation == 0 || shard.Revision == 0 {
+			return nil, ErrBadSnapshot
+		}
+		if _, exists := shards[shard.ShardID]; exists {
+			return nil, ErrBadSnapshot
+		}
+		if shard.State == ShardArchived {
+			if !shard.Removed || shard.RemovedAt == 0 || shard.RemovedAt > snapshot.Generation {
+				return nil, ErrBadSnapshot
+			}
+		}
+		shardCopy := shard
+		shards[shard.ShardID] = &shardCopy
+	}
+
+	entries := make(map[string]*entryEntry, len(snapshot.Entries))
+	shardEntries := make(map[string][]*entryEntry)
+	for index := range snapshot.Entries {
+		entry := snapshot.Entries[index]
+		if entry.EntryID == "" || entry.ShardID == "" || entry.Tenant == "" ||
+			entry.Kind == "" || entry.Payload == "" || entry.Sequence == 0 || entry.Digest == "" ||
+			entry.Generation == 0 || entry.Revision == 0 {
+			return nil, ErrBadSnapshot
+		}
+		if _, exists := entries[entry.EntryID]; exists {
+			return nil, ErrBadSnapshot
+		}
+		shard, exists := shards[entry.ShardID]
+		if !exists || shard.Tenant != entry.Tenant || shard.State == ShardArchived {
+			return nil, ErrBadSnapshot
+		}
+		entryCopy := entry
+		entries[entry.EntryID] = &entryCopy
+		shardEntries[entry.ShardID] = append(shardEntries[entry.ShardID], &entryCopy)
+	}
+
+	tenantIndex := make(map[string][]*shardEntry)
+	liveShards := 0
+	openShards := 0
+	sealedShards := 0
+	liveEntries := 0
+
+	for shardID, shard := range shards {
+		if shard.State == ShardArchived {
+			if len(shardEntries[shardID]) != 0 {
+				return nil, ErrBadSnapshot
+			}
+			continue
+		}
+
+		liveShards++
+		if shard.State == ShardOpen {
+			openShards++
+		} else {
+			sealedShards++
+		}
+
+		chain := shardEntries[shardID]
+		sort.Slice(chain, func(i, j int) bool {
+			return chain[i].Sequence < chain[j].Sequence
+		})
+		if len(chain) != shard.EntryCount || len(chain) > snapshot.Config.MaxEntriesPerShard {
+			return nil, ErrBadSnapshot
+		}
+
+		previousDigest := ""
+		for position, entry := range chain {
+			if entry.Sequence != uint64(position+1) {
+				return nil, ErrBadSnapshot
+			}
+			expectedDigest := chainDigest(
+				previousDigest,
+				entry.ShardID,
+				entry.Tenant,
+				entry.EntryID,
+				entry.Sequence,
+				entry.Kind,
+				entry.Payload,
+			)
+			if expectedDigest != entry.Digest {
+				return nil, ErrBadSnapshot
+			}
+			previousDigest = entry.Digest
+		}
+
+		headDigest := previousDigest
+		if shard.HeadDigest != headDigest {
+			return nil, ErrBadSnapshot
+		}
+		if shard.State == ShardSealed && shard.SealedHead != headDigest {
+			return nil, ErrBadSnapshot
+		}
+
+		tenantIndex[shard.Tenant] = insertTenantShard(tenantIndex[shard.Tenant], shard)
+		liveEntries += len(chain)
+	}
+
+	if liveShards > snapshot.Config.MaxShards || liveEntries > snapshot.Config.MaxEntries ||
+		liveEntries != len(entries) {
+		return nil, ErrBadSnapshot
+	}
+	if snapshot.Stats.Created < uint64(liveShards) ||
+		snapshot.Stats.Appends < uint64(liveEntries) ||
+		snapshot.Stats.Seals < uint64(sealedShards) ||
+		snapshot.Stats.Archived < uint64(countArchivedShards(shards)) ||
+		snapshot.Stats.ReclaimedShards > snapshot.Stats.Archived {
+		return nil, ErrBadSnapshot
+	}
+
+	snapshot.Stats.Shards = liveShards
+	snapshot.Stats.OpenShards = openShards
+	snapshot.Stats.SealedShards = sealedShards
+	snapshot.Stats.Tenants = len(tenantIndex)
+	snapshot.Stats.Entries = liveEntries
+	snapshot.Stats.Generation = snapshot.Generation
+	snapshot.Stats.Revision = snapshot.Revision
+
+	return &restoredChain{
+		cfg:            snapshot.Config,
+		generation:     snapshot.Generation,
+		revision:       snapshot.Revision,
+		shards:         shards,
+		entries:        entries,
+		shardEntries:   shardEntries,
+		tenantIndex:    tenantIndex,
+		stats:          snapshot.Stats,
+		lastCompaction: snapshot.LastCompaction,
+	}, nil
+}
+
+func countArchivedShards(shards map[string]*shardEntry) int {
+	count := 0
+	for _, shard := range shards {
+		if shard.State == ShardArchived {
+			count++
+		}
+	}
+	return count
+}
+
+// entryCapacityConflictError is returned when one append crosses both the
+// per-shard and global entry budgets. It preserves either classification for
+// callers that check the specific violated budget with errors.Is.
+type entryCapacityConflictError struct {
+	shardLimit  bool
+	globalLimit bool
+}
+
+func (e *entryCapacityConflictError) Error() string {
+	switch {
+	case e.shardLimit && e.globalLimit:
+		return "audit entry capacity reached: shard and global limits"
+	case e.shardLimit:
+		return ErrShardEntryCapacity.Error()
+	default:
+		return ErrEntryCapacity.Error()
+	}
+}
+
+func (e *entryCapacityConflictError) Is(target error) bool {
+	return (e.shardLimit && target == ErrShardEntryCapacity) ||
+		(e.globalLimit && target == ErrEntryCapacity)
 }
 
 // validConfig reports whether the bounds are usable.
@@ -395,25 +985,30 @@ func entryRecord(entry *entryEntry) EntryRecord {
 	}
 }
 
-// insertSortedID inserts one identifier into a sorted identifier slice.
-func insertSortedID(ids []string, target string) []string {
-	position := sort.SearchStrings(ids, target)
-	if position < len(ids) && ids[position] == target {
-		return ids
+// insertTenantShard inserts one live shard pointer into a tenant's
+// identifier-sorted index.
+func insertTenantShard(indexed []*shardEntry, shard *shardEntry) []*shardEntry {
+	position := sort.Search(len(indexed), func(index int) bool {
+		return indexed[index].ShardID >= shard.ShardID
+	})
+	if position < len(indexed) && indexed[position].ShardID == shard.ShardID {
+		return indexed
 	}
-	ids = append(ids, "")
-	copy(ids[position+1:], ids[position:])
-	ids[position] = target
-	return ids
+	indexed = append(indexed, nil)
+	copy(indexed[position+1:], indexed[position:])
+	indexed[position] = shard
+	return indexed
 }
 
-// removeSortedID removes one identifier from a sorted identifier slice.
-func removeSortedID(ids []string, target string) []string {
-	position := sort.SearchStrings(ids, target)
-	if position >= len(ids) || ids[position] != target {
-		return ids
+// removeTenantShard removes one shard pointer from a tenant's sorted index.
+func removeTenantShard(indexed []*shardEntry, shardID string) []*shardEntry {
+	position := sort.Search(len(indexed), func(index int) bool {
+		return indexed[index].ShardID >= shardID
+	})
+	if position >= len(indexed) || indexed[position].ShardID != shardID {
+		return indexed
 	}
-	return append(ids[:position], ids[position+1:]...)
+	return append(indexed[:position], indexed[position+1:]...)
 }
 
 // chainDigest renders the digest of one chained audit entry.
@@ -424,6 +1019,6 @@ func chainDigest(previous, shardID, tenant, entryID string, sequence uint64, kin
 }
 
 // marshalIntegrityChainSnapshot encodes a snapshot.
-func marshalIntegrityChainSnapshot(snap integrityChainSnapshot) ([]byte, error) {
-	return json.Marshal(snap)
+func marshalIntegrityChainSnapshot(snapshot integrityChainSnapshot) ([]byte, error) {
+	return json.Marshal(snapshot)
 }
