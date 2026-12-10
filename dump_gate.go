@@ -129,6 +129,11 @@ type DumpGate struct {
 	mu         sync.Mutex
 	generation uint64
 	stats      DumpStats
+	procs      map[string]*gateProcess
+	head       *gateProcess
+	tail       *gateProcess
+	reapCursor *gateProcess
+	liveCount  int
 }
 
 // NewDumpGate builds an empty gate at generation 1.
@@ -158,147 +163,5 @@ func (g *DumpGate) Generation() uint64 {
 func (g *DumpGate) Stats() DumpStats {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.stats
-}
-
-// ProcCount reports how many live processes the gate tracks.
-func (g *DumpGate) ProcCount() int {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return 0
-}
-
-// Proc reports one registered process, including one that exited but was not
-// reclaimed yet.
-func (g *DumpGate) Proc(pid string) (ProcRecord, bool) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return ProcRecord{}, false
-}
-
-// Procs reports every registered process in ascending identifier order.
-func (g *DumpGate) Procs() []ProcRecord {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return nil
-}
-
-// ExitedProcs reports the processes that exited but were not reclaimed yet.
-func (g *DumpGate) ExitedProcs() []ProcRecord {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return nil
-}
-
-// Register adds one live process at credential epoch 1 with the open tier. The
-// identifiers must not be empty, the process must not already be registered and
-// the capacity must not be exceeded.
-func (g *DumpGate) Register(pid, uid string) (ProcRecord, error) {
-	return ProcRecord{}, errNotImplemented
-}
-
-// SetDumpable sets the explicit dump flag of one live process at the epoch the
-// caller observed. A true flag yields the open tier, a false flag the denied
-// tier. The change advances the credential epoch.
-func (g *DumpGate) SetDumpable(pid string, dumpable bool, epoch uint64) (ProcRecord, error) {
-	return ProcRecord{}, errNotImplemented
-}
-
-// Dumpable reports the tier of one process at the epoch the caller observed.
-// A process that exited is rejected; a stale epoch is rejected.
-func (g *DumpGate) Dumpable(pid string, epoch uint64) (DumpVerdict, error) {
-	return DumpVerdict{}, errNotImplemented
-}
-
-// DumpableAll reports the verdict of every live process in ascending order.
-func (g *DumpGate) DumpableAll() []DumpVerdict {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return nil
-}
-
-// ExecSetuid performs an exec under changed credentials. The observed epoch
-// must match, the new owner must differ from the current one and the tier is
-// recomputed from the configured suid rule. The change advances the credential
-// epoch and records one trace entry.
-func (g *DumpGate) ExecSetuid(pid, uid string, epoch uint64) (CredChange, error) {
-	return CredChange{}, errNotImplemented
-}
-
-// Setuid changes credentials without an exec and recomputes the tier from the
-// configured suid rule. The observed epoch must match.
-func (g *DumpGate) Setuid(pid, uid string, epoch uint64) (CredChange, error) {
-	return CredChange{}, errNotImplemented
-}
-
-// Exit marks one live process as exited at the epoch the caller observed. The
-// process no longer serves dump decisions and its slot is released for a new
-// registration.
-func (g *DumpGate) Exit(pid string, epoch uint64) error {
-	return errNotImplemented
-}
-
-// Reap removes at most MaxProcs exited records in one bounded pass and reports
-// how many were examined and how much of the budget was left.
-func (g *DumpGate) Reap() (ReapReport, error) {
-	return ReapReport{}, errNotImplemented
-}
-
-// RequestDump judges one dump request. The requester must be the owner of the
-// process or root, the process must be live, the tier must permit the dump and
-// the observed epoch must match.
-func (g *DumpGate) RequestDump(pid, requester string, epoch uint64) (DumpVerdict, error) {
-	return DumpVerdict{}, errNotImplemented
-}
-
-// Configure replaces the bounds. MaxProcs must be positive, SuidDumpable must
-// be one of 0, 1 or 2 and the configuration must be able to hold the live
-// processes already registered. A successful configuration advances the
-// generation.
-func (g *DumpGate) Configure(cfg DumpConfig) error {
-	return errNotImplemented
-}
-
-// ProcEpoch reports the credential epoch of one registered process.
-func (g *DumpGate) ProcEpoch(pid string) (uint64, bool) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return 0, false
-}
-
-// Trace reports the credential changes of one process in order.
-func (g *DumpGate) Trace(pid string) []CredChange {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return nil
-}
-
-// Recompute recomputes the tier of one live process from its owner and the
-// configured rule at the epoch the caller observed, advancing the epoch.
-func (g *DumpGate) Recompute(pid string, epoch uint64) (ProcRecord, error) {
-	return ProcRecord{}, errNotImplemented
-}
-
-// Snapshot exports the gate as opaque bytes.
-func (g *DumpGate) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
-}
-
-// Restore replaces the whole gate state with one snapshot atomically. A
-// malformed payload is rejected and leaves the current state untouched.
-func (g *DumpGate) Restore(data []byte) error {
-	return errNotImplemented
-}
-
-// ResidentBytes reports the resident size of the process registry.
-func (g *DumpGate) ResidentBytes() int {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return 0
-}
-
-// Audit reports whether the registry, the credential epochs and the counters
-// agree.
-func (g *DumpGate) Audit() (DumpAudit, error) {
-	return DumpAudit{}, errNotImplemented
+	return g.statsLocked()
 }
