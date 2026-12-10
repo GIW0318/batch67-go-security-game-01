@@ -247,38 +247,49 @@ func TestMoveMergesIntoMatchingStack(t *testing.T) {
 	openInventory(t, compactor, "alice")
 	putItem(t, compactor, "alice", "item-a", 4)
 	putItem(t, compactor, "alice", "item-a", 3)
-	merged, err := compactor.Move("alice", 0, 1)
+	putItem(t, compactor, "alice", "item-a", 3)
+	removed, err := compactor.Remove("alice", "item-a", 1)
+	if err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if removed.Slot != 0 || removed.Count != 6 || removed.Revision != 4 {
+		t.Fatalf("partial Remove = %+v, want six units in slot 0 at revision 4", removed)
+	}
+	merged, err := compactor.Move("alice", 1, 0)
 	if err != nil {
 		t.Fatalf("Move: %v", err)
 	}
-	if !merged.Merged || merged.Count != 7 || merged.To != 1 || merged.Revision != 3 {
-		t.Fatalf("merge Move = %+v, want seven units in slot 1", merged)
+	if !merged.Merged || merged.From != 1 || merged.To != 0 || merged.Count != cfg.MaxStack || merged.Revision != 5 {
+		t.Fatalf("merge Move = %+v, want %d units in slot 0 at revision 5", merged, cfg.MaxStack)
 	}
-	if _, ok := compactor.SlotAt("alice", 0); ok {
-		t.Fatal("SlotAt(0) still reports the merged source")
+	if _, ok := compactor.SlotAt("alice", 1); ok {
+		t.Fatal("SlotAt(1) still reports the merged source")
 	}
-	if stored, ok := compactor.Lookup("alice", "item-a"); !ok || stored.Slot != 1 || stored.Count != 7 {
-		t.Fatalf("Lookup(item-a) = %+v/%v, want seven units in slot 1", stored, ok)
+	if destination, ok := compactor.SlotAt("alice", 0); !ok || destination.ItemID != "item-a" || destination.Count != cfg.MaxStack {
+		t.Fatalf("SlotAt(0) after merge = %+v/%v, want a full stack", destination, ok)
+	}
+	if stored, ok := compactor.Lookup("alice", "item-a"); !ok || stored.Slot != 0 || stored.Count != cfg.MaxStack {
+		t.Fatalf("Lookup(item-a) = %+v/%v, want %d units in slot 0", stored, ok, cfg.MaxStack)
 	}
 	if got := compactor.Items("alice"); len(got) != 1 {
 		t.Fatalf("Items(alice) = %+v, want one item after the merge", got)
 	}
-	overflow := putItem(t, compactor, "alice", "item-a", 3)
-	if overflow.Slot != 0 || overflow.Count != 3 || overflow.Revision != 4 {
-		t.Fatalf("Put after merge = %+v, want three units back in slot 0", overflow)
+	overflow := putItem(t, compactor, "alice", "item-a", 1)
+	if overflow.Slot != 1 || overflow.Count != 1 || overflow.Revision != 6 {
+		t.Fatalf("Put after merge = %+v, want one unit in slot 1 at revision 6", overflow)
 	}
-	if _, err := compactor.Move("alice", 0, 1); !errors.Is(err, impl.ErrStackLimit) {
+	if _, err := compactor.Move("alice", 1, 0); !errors.Is(err, impl.ErrStackLimit) {
 		t.Fatalf("Move beyond the stack limit = %v, want ErrStackLimit", err)
 	}
-	if source, ok := compactor.SlotAt("alice", 0); !ok || source.Count != 3 {
-		t.Fatalf("SlotAt(0) after the rejected move = %+v/%v, want three units kept", source, ok)
+	if source, ok := compactor.SlotAt("alice", 1); !ok || source.Count != 1 {
+		t.Fatalf("SlotAt(1) after the rejected move = %+v/%v, want the source unit kept", source, ok)
 	}
-	if destination, ok := compactor.SlotAt("alice", 1); !ok || destination.Count != cfg.MaxStack {
-		t.Fatalf("SlotAt(1) after the rejected move = %+v/%v, want the full stack", destination, ok)
+	if destination, ok := compactor.SlotAt("alice", 0); !ok || destination.Count != cfg.MaxStack {
+		t.Fatalf("SlotAt(0) after the rejected move = %+v/%v, want the unchanged full stack", destination, ok)
 	}
 	stats := compactor.Stats()
-	if stats.Moves != 1 || stats.Merges != 1 || stats.Puts != 3 || stats.Rejected != 1 || stats.Revision != 4 {
-		t.Fatalf("Stats() = %+v, want one merge and one rejection", stats)
+	if stats.Moves != 1 || stats.Merges != 1 || stats.Puts != 4 || stats.Removed != 1 || stats.Rejected != 1 || stats.Revision != 6 {
+		t.Fatalf("Stats() = %+v, want one legal merge, one partial removal and one rejection", stats)
 	}
 }
 
